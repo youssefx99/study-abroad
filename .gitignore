@@ -45,3 +45,6 @@ docs/
 
 # crash dumps
 *.stackdump
+
+# Handoff document
+HANDOFF.md
