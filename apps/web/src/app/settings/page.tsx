@@ -4,19 +4,31 @@ import * as React from 'react';
 import { Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
-import { KeyRound, Save, Trash2, CheckCircle2, XCircle, Lock, Server, RefreshCw, Palette, Sun, Moon, Monitor, Download } from 'lucide-react';
+import { KeyRound, Save, Trash2, CheckCircle2, XCircle, Lock, Server, RefreshCw, Palette, Sun, Moon, Monitor, Download, Sparkles, ExternalLink } from 'lucide-react';
 import { useTheme } from 'next-themes';
+import { LLM_PROVIDERS } from '@flow/shared';
 import { api, fetcher, ApiError, CLOUD_MODE } from '@/lib/api';
 import { ApiKeyCard } from '@/components/api-key-card';
 import { exportWorkspace, clearWorkspace, workspaceSize } from '@/lib/cloud/store';
 import { downloadFile } from '@/lib/utils';
-import type { Settings, Meta, HealthReport } from '@/lib/types';
+import type { Settings, Meta, HealthReport, LlmProvider, LlmProviderOption } from '@/lib/types';
 import { cn, formatDuration } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Field, Input, Select, ComboInput } from '@/components/ui/field';
 import { Panel, PanelHeader, Tabs, TabsList, TabsTrigger, TabsContent, Badge, Notice, SwitchRow } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
 import { PageBody, PageHeader, LoadingBlock, ErrorBlock } from '@/components/shared';
+
+const PROVIDERS = LLM_PROVIDERS as unknown as LlmProviderOption[];
+
+function providerMeta(value: LlmProvider): LlmProviderOption {
+  return PROVIDERS.find((entry) => entry.value === value) ?? PROVIDERS[0];
+}
+
+/** The model field that belongs to a provider. */
+function modelFor(settings: Settings, provider: LlmProvider): string {
+  return provider === 'sovereign' ? settings.sovereignModel : settings.openaiModel;
+}
 
 export default function SettingsPage() {
   return (
@@ -43,14 +55,29 @@ function SettingsContent() {
   const [tab, setTab] = React.useState(searchParams.get('tab') ?? 'keys');
   const [draft, setDraft] = React.useState<Settings | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const [switching, setSwitching] = React.useState(false);
 
   React.useEffect(() => {
     if (data && !draft) setDraft(data);
   }, [data, draft]);
 
+  // Only these fields are edited on this page. Key state and the resolved
+  // engine change without an edit — a test, a switch, a key removal — and
+  // comparing them would leave the Save button permanently enabled.
+  const editableFields = (settings: Settings) => ({
+    provider: settings.provider,
+    openaiModel: settings.openaiModel,
+    sovereignModel: settings.sovereignModel,
+    defaultLanguage: settings.defaultLanguage,
+    defaultTone: settings.defaultTone,
+    defaultWordCount: settings.defaultWordCount,
+    defaultConcurrency: settings.defaultConcurrency,
+    demoMode: settings.demoMode,
+  });
+
   const dirty = React.useMemo(() => {
     if (!draft || !data) return false;
-    return JSON.stringify({ ...draft, apiKey: null, updatedAt: '' }) !== JSON.stringify({ ...data, apiKey: null, updatedAt: '' });
+    return JSON.stringify(editableFields(draft)) !== JSON.stringify(editableFields(data));
   }, [draft, data]);
 
   const save = async () => {
@@ -58,6 +85,9 @@ function SettingsContent() {
     setSaving(true);
     try {
       const saved = await api.patch<Settings>('/api/settings', {
+        provider: draft.provider,
+        openaiModel: draft.openaiModel,
+        sovereignModel: draft.sovereignModel,
         defaultLanguage: draft.defaultLanguage,
         defaultTone: draft.defaultTone,
         defaultWordCount: draft.defaultWordCount,
@@ -71,6 +101,46 @@ function SettingsContent() {
       toast.error('Could not save', err instanceof ApiError ? err.message : 'Unexpected error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  /**
+   * Switching provider is saved at once rather than waiting for the Save
+   * button: the key panel below, the header badge, and every later run all
+   * read the saved choice, and a key added under the wrong provider would be
+   * filed in the wrong slot.
+   */
+  const switchProvider = async (provider: LlmProvider) => {
+    if (!draft || draft.provider === provider || switching) return;
+
+    const previous = draft.provider;
+    setSwitching(true);
+    setDraft({ ...draft, provider });
+
+    try {
+      const saved = await api.patch<Settings>('/api/settings', { provider });
+      // Merge only the provider-owned fields, so unsaved edits elsewhere on
+      // this page survive the switch.
+      setDraft((current) =>
+        current
+          ? {
+              ...current,
+              provider: saved.provider,
+              updatedAt: saved.updatedAt,
+              apiKey: saved.apiKey,
+              providers: saved.providers,
+              engine: saved.engine,
+              demoModeActive: saved.demoModeActive,
+            }
+          : saved,
+      );
+      await mutate(saved, false);
+      toast.success(`Using ${providerMeta(provider).label}`, 'Every model call now uses this provider.');
+    } catch (err) {
+      setDraft((current) => (current ? { ...current, provider: previous } : current));
+      toast.error('Could not switch provider', err instanceof ApiError ? err.message : 'Unexpected error');
+    } finally {
+      setSwitching(false);
     }
   };
 
@@ -96,7 +166,7 @@ function SettingsContent() {
     <>
       <PageHeader
         title="Settings"
-        description="Your API key, the models each stage uses, and the defaults every new run starts from."
+        description="Which provider and model every stage uses, your keys, and the defaults every new run starts from."
         action={
           <Button variant="primary" onClick={save} loading={saving} disabled={!dirty}>
             <Save />
@@ -117,16 +187,36 @@ function SettingsContent() {
 
             <div className="p-5">
               <TabsContent value="keys">
-                {CLOUD_MODE ? (
-                  <div className="max-w-2xl">
-                    <ApiKeyCard />
-                  </div>
-                ) : (
-                  /* Read from the SWR copy, not the local draft: the key state
-                     is server-owned and `draft` is seeded once, so a saved or
-                     cleared key would otherwise keep showing the old value. */
-                  <ApiKeyPanel settings={data ?? draft} onChanged={() => mutate()} />
-                )}
+                <div className="max-w-2xl space-y-6">
+                  <ProviderChooser
+                    settings={data ?? draft}
+                    active={draft.provider}
+                    switching={switching}
+                    onSelect={switchProvider}
+                  />
+
+                  <ModelPicker
+                    settings={draft}
+                    provider={draft.provider}
+                    onChange={(model) =>
+                      setDraft(
+                        draft.provider === 'sovereign'
+                          ? { ...draft, sovereignModel: model }
+                          : { ...draft, openaiModel: model },
+                      )
+                    }
+                  />
+
+                  {/* Read from the SWR copy for key state, not the local draft:
+                      the key is server-owned and `draft` is seeded once, so a
+                      saved or cleared key would otherwise keep showing the old
+                      value. */}
+                  {CLOUD_MODE ? (
+                    <ApiKeyCard provider={draft.provider} onChanged={() => mutate()} />
+                  ) : (
+                    <ApiKeyPanel settings={data ?? draft} provider={draft.provider} onChanged={() => mutate()} />
+                  )}
+                </div>
               </TabsContent>
 
               <TabsContent value="defaults" className="max-w-2xl space-y-5">
@@ -217,8 +307,132 @@ function SettingsContent() {
   );
 }
 
-function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: () => void }) {
+function ProviderChooser({
+  settings,
+  active,
+  switching,
+  onSelect,
+}: {
+  settings: Settings;
+  active: LlmProvider;
+  switching: boolean;
+  onSelect: (provider: LlmProvider) => void;
+}) {
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center gap-2">
+        <Sparkles className="size-4 text-[var(--color-text-faint)]" />
+        <h3 className="text-[0.9375rem] font-semibold text-[var(--color-text)]">Provider</h3>
+      </div>
+      <p className="text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+        Every model call — a run, a CV import, the key test — uses this provider, its key, and its model. The other
+        provider&rsquo;s key is kept, so switching back does not lose it.
+      </p>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        {PROVIDERS.map((provider) => {
+          const selected = active === provider.value;
+          const key = settings.providers?.[provider.value] ?? settings.apiKey;
+          const model = modelFor(settings, provider.value);
+
+          return (
+            <button
+              key={provider.value}
+              type="button"
+              onClick={() => onSelect(provider.value)}
+              disabled={switching}
+              aria-pressed={selected}
+              className={cn(
+                'rounded-[var(--radius-control)] border p-4 text-left transition-colors disabled:opacity-60',
+                selected
+                  ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
+                  : 'border-[var(--color-border)] hover:bg-[var(--color-surface-sunken)]',
+              )}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p
+                    className={cn(
+                      'text-[0.9375rem] font-medium',
+                      selected ? 'text-[var(--color-accent)]' : 'text-[var(--color-text)]',
+                    )}
+                  >
+                    {provider.label}
+                  </p>
+                  <p className="mt-1 text-[0.75rem] leading-relaxed text-[var(--color-text-muted)]">{provider.hint}</p>
+                </div>
+                <span
+                  className={cn(
+                    'mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border',
+                    selected
+                      ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-white'
+                      : 'border-[var(--color-border-strong)] text-transparent',
+                  )}
+                  aria-hidden
+                >
+                  <CheckCircle2 className="size-3.5" />
+                </span>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Badge tone={key?.present ? 'positive' : 'warning'}>{key?.present ? 'Key saved' : 'No key yet'}</Badge>
+                <span className="truncate font-[family-name:var(--font-mono)] text-[0.6875rem] text-[var(--color-text-faint)]">
+                  {model}
+                </span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function ModelPicker({
+  settings,
+  provider,
+  onChange,
+}: {
+  settings: Settings;
+  provider: LlmProvider;
+  onChange: (model: string) => void;
+}) {
+  const meta = providerMeta(provider);
+  const current = modelFor(settings, provider);
+  const suggestions = Array.from(new Set([current, ...meta.models.map((model) => model.value)].filter(Boolean)));
+  const hint = meta.models.find((model) => model.value === current)?.hint ?? 'Any model id this key can reach.';
+
+  return (
+    <Field label={`${meta.label} model`} hint={hint}>
+      {({ id }) => (
+        <ComboInput
+          id={id}
+          listId={`flow-models-${provider}`}
+          options={suggestions}
+          value={current}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={meta.defaultModel}
+          spellCheck={false}
+        />
+      )}
+    </Field>
+  );
+}
+
+function ApiKeyPanel({
+  settings,
+  provider,
+  onChanged,
+}: {
+  settings: Settings;
+  provider: LlmProvider;
+  onChanged: () => void;
+}) {
   const toast = useToast();
+  const meta = providerMeta(provider);
+  const key = settings.providers?.[provider] ?? settings.apiKey;
+  const envVar = provider === 'sovereign' ? 'SOVEREIGN_API_KEY' : 'OPENAI_API_KEY';
+
   const [value, setValue] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
@@ -227,11 +441,11 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
   const save = async () => {
     setSaving(true);
     try {
-      await api.put('/api/settings/api-key', { apiKey: value.trim() });
+      await api.put('/api/settings/api-key', { apiKey: value.trim(), provider });
       setValue('');
       setTestResult(null);
       onChanged();
-      toast.success('API key saved', 'Test it below to confirm it works.');
+      toast.success(`${meta.label} key saved`, 'Test it below to confirm it works.');
     } catch (err) {
       toast.error('Could not save the key', err instanceof ApiError ? err.message : 'Unexpected error');
     } finally {
@@ -241,10 +455,10 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
 
   const clear = async () => {
     try {
-      await api.delete('/api/settings/api-key');
+      await api.delete(`/api/settings/api-key?provider=${provider}`);
       setTestResult(null);
       onChanged();
-      toast.success('API key cleared', 'Flow is back in demo mode.');
+      toast.success(`${meta.label} key cleared`, 'Flow is back in demo mode if this was the active provider.');
     } catch (err) {
       toast.error('Could not clear the key', err instanceof ApiError ? err.message : 'Unexpected error');
     }
@@ -264,22 +478,22 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
   };
 
   return (
-    <div className="max-w-2xl space-y-5">
-      {settings.apiKey.present ? (
-        <Notice tone="positive" icon={<CheckCircle2 />} title="A key is configured">
-          <span className="font-[family-name:var(--font-mono)]">{settings.apiKey.hint}</span>
-          {settings.apiKey.source === 'environment' && ' — set by the environment, so it cannot be changed here.'}
+    <div className="space-y-5">
+      {key.present ? (
+        <Notice tone="positive" icon={<CheckCircle2 />} title={`${meta.label} key configured`}>
+          <span className="font-[family-name:var(--font-mono)]">{key.hint}</span>
+          {key.source === 'environment' && ' — set by the environment, so it cannot be changed here.'}
         </Notice>
       ) : (
-        <Notice tone="warning" icon={<KeyRound />} title="No key yet, so Flow is in demo mode">
+        <Notice tone="warning" icon={<KeyRound />} title={`No ${meta.label} key yet, so Flow is in demo mode`}>
           Every stage returns representative output instead of calling a model. The whole product works; nothing is real.
         </Notice>
       )}
 
-      {settings.apiKey.editable ? (
+      {key.editable ? (
         <>
           <Field
-            label="OpenAI API key"
+            label={meta.keyLabel}
             hint="Stored on this machine in data/secrets.json, which is gitignored. It is never sent back to the browser."
           >
             {({ id }) => (
@@ -288,7 +502,7 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
                 type="password"
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
-                placeholder={settings.apiKey.present ? 'Enter a new key to replace the current one' : 'sk-...'}
+                placeholder={key.present ? 'Enter a new key to replace the current one' : meta.keyPlaceholder}
                 autoComplete="off"
                 spellCheck={false}
               />
@@ -298,24 +512,30 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
           <div className="flex flex-wrap gap-2">
             <Button variant="primary" onClick={save} loading={saving} disabled={value.trim().length < 20}>
               <Save />
-              {settings.apiKey.present ? 'Replace key' : 'Save key'}
+              {key.present ? 'Replace key' : 'Save key'}
             </Button>
-            <Button variant="secondary" onClick={test} loading={testing} disabled={!settings.apiKey.present}>
+            <Button variant="secondary" onClick={test} loading={testing} disabled={!key.present}>
               Test the key
             </Button>
-            {settings.apiKey.present && (
+            {key.present && (
               <Button variant="dangerGhost" onClick={clear}>
                 <Trash2 />
                 Clear
               </Button>
             )}
+            <Button asChild variant="ghost">
+              <a href={meta.keyUrl} target="_blank" rel="noreferrer noopener">
+                Get a key
+                <ExternalLink />
+              </a>
+            </Button>
           </div>
         </>
       ) : (
         <div className="space-y-4">
           <Notice tone="neutral" icon={<Lock />}>
-            The key comes from <code className="font-[family-name:var(--font-mono)]">OPENAI_API_KEY</code> in your
-            environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
+            The key comes from <code className="font-[family-name:var(--font-mono)]">{envVar}</code> in your environment.
+            Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
           </Notice>
           <Button variant="secondary" onClick={test} loading={testing}>
             Test the key
@@ -333,6 +553,7 @@ function ApiKeyPanel({ settings, onChanged }: { settings: Settings; onChanged: (
         <h3 className="text-[0.8125rem] font-medium text-[var(--color-text)]">How the key is handled</h3>
         <ul className="mt-2 space-y-1.5 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
           <li>Written to a gitignored file on this machine, never to the browser or a third-party server.</li>
+          <li>Each provider keeps its own key, so switching back does not discard the other credential.</li>
           <li>The stage services read it from disk rather than receiving it in a request, so it stays out of logs.</li>
           <li>Only a masked hint is ever returned by the API.</li>
         </ul>

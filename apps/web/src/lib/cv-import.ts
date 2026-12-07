@@ -1,5 +1,7 @@
 import { api, ApiError, CLOUD_MODE } from './api';
 import { getApiKey } from './cloud/api-key';
+import { read } from './cloud/store';
+import { settingsSchema } from '@flow/shared';
 import { localId } from './utils';
 import type { Profile } from './types';
 
@@ -92,6 +94,8 @@ const SYSTEM = `You read a CV and lay it out as structured data.
 
 You transcribe. You do not embellish, infer a degree class that is not written, invent dates, or improve on how something is described. If the CV does not say it, the field stays empty.
 
+Use customFields only for sections the other fields do not cover, such as projects, awards, leadership, certifications, and volunteering. Never repeat education, experience, publications, skills, or links there.
+
 CVs come from every country and every field. Never convert a grade to a scale you find familiar: record the number and the scale exactly as written. Degree names, institutions, and test names stay in the CV's own wording.`;
 
 const SCHEMA = {
@@ -122,8 +126,13 @@ const SCHEMA = {
           gradeValue: { type: 'string', description: 'The number only, exactly as written' },
           gradeScale: { type: 'string', description: 'What it is out of, exactly as written' },
           thesisTitle: { type: 'string' },
+          notes: {
+            type: 'string',
+            description:
+              'Coursework, honours, scholarships, or other detail attached to this degree. One item per line.',
+          },
         },
-        required: ['degree', 'field', 'institution', 'country', 'startYear', 'endYear', 'gradeValue', 'gradeScale', 'thesisTitle'],
+        required: ['degree', 'field', 'institution', 'country', 'startYear', 'endYear', 'gradeValue', 'gradeScale', 'thesisTitle', 'notes'],
         additionalProperties: false,
       },
     },
@@ -190,6 +199,17 @@ const SCHEMA = {
         additionalProperties: false,
       },
     },
+    customFields: {
+      type: 'array',
+      description:
+        'Sections the other fields do not cover: projects, awards, leadership, certifications, volunteering. Do not repeat education, experience, publications, skills, or links here.',
+      items: {
+        type: 'object',
+        properties: { label: { type: 'string' }, value: { type: 'string' } },
+        required: ['label', 'value'],
+        additionalProperties: false,
+      },
+    },
   },
   required: [
     'fullName',
@@ -209,6 +229,7 @@ const SCHEMA = {
     'experience',
     'publications',
     'links',
+    'customFields',
   ],
   additionalProperties: false,
 };
@@ -232,6 +253,7 @@ export interface CvFields {
   experience: Record<string, string>[];
   publications: Record<string, string>[];
   links: Record<string, string>[];
+  customFields: Record<string, string>[];
 }
 
 /**
@@ -239,10 +261,22 @@ export interface CvFields {
  * @throws {CvImportError}
  */
 export async function parseCv(text: string): Promise<CvFields> {
-  const apiKey = CLOUD_MODE ? getApiKey() : undefined;
+  let apiKey: string | undefined;
+  let provider: 'openai' | 'sovereign' | undefined;
+  let model: string | undefined;
 
-  if (CLOUD_MODE && !apiKey) {
-    throw new CvImportError('Add your OpenAI key under Settings first. Reading a CV needs a real model call.');
+  if (CLOUD_MODE) {
+    // The saved provider decides which key and model read the CV, exactly as it
+    // does for a run. Both are sent with the request; the server holds neither.
+    const stored = settingsSchema.parse(read('settings', {}));
+    provider = stored.provider === 'sovereign' ? 'sovereign' : 'openai';
+    model = provider === 'sovereign' ? stored.sovereignModel : stored.openaiModel;
+    apiKey = getApiKey(provider);
+
+    if (!apiKey) {
+      const label = provider === 'sovereign' ? 'SovereignEG' : 'OpenAI';
+      throw new CvImportError(`Add your ${label} key under Settings first. Reading a CV needs a real model call.`);
+    }
   }
 
   // Hosted: the stateless route, carrying the visitor's own key. Self-hosted:
@@ -253,6 +287,8 @@ export async function parseCv(text: string): Promise<CvFields> {
   try {
     const result = await api.post<{ output: CvFields }>(path, {
       apiKey,
+      provider,
+      model,
       context: {},
       step: {
         key: 'cv_import',
@@ -319,7 +355,7 @@ export function mergeCvIntoProfile(current: Profile, fields: CvFields, cvText: s
         gradeValue: clean(row.gradeValue),
         gradeScale: clean(row.gradeScale),
         thesisTitle: clean(row.thesisTitle),
-        notes: '',
+        notes: clean(row.notes),
       })),
     ),
 
@@ -380,8 +416,19 @@ export function mergeCvIntoProfile(current: Profile, fields: CvFields, cvText: s
         .map((row) => ({ id: localId('lnk'), label: clean(row.label) || 'Link', url: clean(row.url) })),
     ),
 
-    // The CV text itself is kept so prompts can quote it. There is no tab for
-    // it any more; the Preview tab shows exactly what the model receives.
+    // Projects, awards, and similar sections have no dedicated tab, so the CV
+    // reader keeps them as free-form details. They are the one part of the CV
+    // that the structured fields above cannot reconstruct.
+    customFields: keepList(
+      current.customFields,
+      (fields.customFields ?? [])
+        .filter((row) => clean(row.label) && clean(row.value))
+        .map((row) => ({ id: localId('cfd'), label: clean(row.label), value: clean(row.value) })),
+    ),
+
+    // The CV text is kept as a fallback for a profile that has not been
+    // structured yet. Once education, experience, publications, or skills are
+    // filled, the prompt block uses those and does not repeat the CV.
     documents: [
       { id: localId('doc'), label: 'CV', kind: 'cv', url: '', text: cvText },
       ...current.documents.filter((d) => d.kind !== 'cv'),
@@ -400,5 +447,6 @@ export function summariseFields(fields: CvFields): { label: string; count: numbe
     { label: 'Interests', count: fields.researchInterests?.length ?? 0 },
     { label: 'Skills', count: fields.skills?.length ?? 0 },
     { label: 'Links', count: fields.links?.length ?? 0 },
+    { label: 'Details', count: fields.customFields?.length ?? 0 },
   ];
 }

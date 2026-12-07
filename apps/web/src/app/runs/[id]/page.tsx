@@ -3,6 +3,7 @@
 import * as React from 'react';
 import { use } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import useSWR from 'swr';
 import {
   Square,
@@ -15,12 +16,13 @@ import {
   Save,
   Pencil,
   Download,
+  Trash2,
 } from 'lucide-react';
 import { api, fetcher, subscribeToRun, ApiError } from '@/lib/api';
 import type { Run, RunItem, RunStep, RunEvent, RunStreamMessage } from '@/lib/types';
 import { cn, countWords, formatCost, formatDuration, formatNumber, humanizeKey, timeAgo } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { Textarea, Input } from '@/components/ui/field';
+import { Textarea, Input, Select } from '@/components/ui/field';
 import { Panel, Tabs, TabsList, TabsTrigger, TabsContent, Badge, Notice, Progress, Tooltip, EmptyState } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
 import {
@@ -35,6 +37,7 @@ import {
   JsonBlock,
   CopyButton,
 } from '@/components/shared';
+import { RenameRunDialog, DeleteRunDialog } from '@/components/run-dialogs';
 
 /**
  * Run detail.
@@ -44,15 +47,23 @@ import {
  * jumping from empty to finished, which is the difference between a progress
  * indicator you trust and one you reload.
  */
+
+/** How a fit-score filter compares the threshold. */
+type FitOperator = 'gte' | 'gt' | 'lte' | 'lt';
 export default function RunPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const toast = useToast();
+  const router = useRouter();
 
   const { data, error, isLoading, mutate } = useSWR<Run>(`/api/runs/${id}`, fetcher);
   const [run, setRun] = React.useState<Run | null>(null);
   const [selectedTarget, setSelectedTarget] = React.useState<string | null>(null);
   const [cancelling, setCancelling] = React.useState(false);
   const [streamLost, setStreamLost] = React.useState(false);
+  const [fitOperator, setFitOperator] = React.useState<FitOperator>('gte');
+  const [fitThreshold, setFitThreshold] = React.useState('');
+  const [renaming, setRenaming] = React.useState(false);
+  const [deleting, setDeleting] = React.useState(false);
 
   /**
    * Merge rule between the polled copy and the streamed one.
@@ -73,6 +84,30 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
   }, [data]);
 
   const isLive = run?.status === 'running' || run?.status === 'queued';
+
+  const items = run?.items ?? [];
+  const threshold = Number(fitThreshold);
+  const hasFitFilter = fitThreshold.trim() !== '' && Number.isFinite(threshold);
+  // The fit score is the one number that lets a long run be triaged: 64 targets
+  // are not worth reading in order, but the dozen above 60 are.
+  const visibleItems = React.useMemo(() => {
+    if (!hasFitFilter) return items;
+    return items.filter((entry) => {
+      const score = fitScoreOf(entry);
+      if (score === null) return false;
+      switch (fitOperator) {
+        case 'gt':
+          return score > threshold;
+        case 'lte':
+          return score <= threshold;
+        case 'lt':
+          return score < threshold;
+        case 'gte':
+        default:
+          return score >= threshold;
+      }
+    });
+  }, [items, hasFitFilter, threshold, fitOperator]);
 
   // Subscribe only while the run can still change. A finished run is static, so
   // holding a connection open for it wastes a socket on both ends.
@@ -117,10 +152,18 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
   // Open the first target that has something to show, so the results pane is
   // never empty when there is output to read.
   React.useEffect(() => {
-    if (selectedTarget || !run?.items.length) return;
-    const withOutput = run.items.find((item) => item.steps.some((s) => s.status === 'succeeded'));
-    setSelectedTarget((withOutput ?? run.items[0]).targetId);
-  }, [run, selectedTarget]);
+    if (selectedTarget || !visibleItems.length) return;
+    const withOutput = visibleItems.find((item) => item.steps.some((s) => s.status === 'succeeded'));
+    setSelectedTarget((withOutput ?? visibleItems[0]).targetId);
+  }, [visibleItems, selectedTarget]);
+
+  // A filter can hide the target that is currently open. Move to the first
+  // visible one rather than leaving the pane on a row the list no longer shows.
+  React.useEffect(() => {
+    if (!selectedTarget || !visibleItems.length) return;
+    if (visibleItems.some((item) => item.targetId === selectedTarget)) return;
+    setSelectedTarget(visibleItems[0].targetId);
+  }, [visibleItems, selectedTarget]);
 
   const cancel = async () => {
     setCancelling(true);
@@ -152,7 +195,7 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
     );
   }
 
-  const item = run.items.find((i) => i.targetId === selectedTarget) ?? run.items[0] ?? null;
+  const item = visibleItems.find((i) => i.targetId === selectedTarget) ?? visibleItems[0] ?? null;
 
   return (
     <>
@@ -172,6 +215,14 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
                 Demo mode
               </Badge>
             )}
+            <Button variant="secondary" onClick={() => setRenaming(true)}>
+              <Pencil />
+              Rename
+            </Button>
+            <Button variant="dangerGhost" onClick={() => setDeleting(true)}>
+              <Trash2 />
+              Delete
+            </Button>
             {isLive ? (
               <Button variant="danger" onClick={cancel} loading={cancelling}>
                 <Square />
@@ -236,60 +287,164 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
           {/* Target list, doubling as progress. */}
           <Panel className="overflow-hidden lg:sticky lg:top-20 lg:max-h-[calc(100vh-7rem)] lg:self-start lg:overflow-y-auto">
             <div className="sticky top-0 border-b border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2.5">
-              <h2 className="text-[0.8125rem] font-semibold text-[var(--color-text)]">
-                Targets ({run.items.length})
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[0.8125rem] font-semibold text-[var(--color-text)]">
+                  Targets ({hasFitFilter ? `${visibleItems.length} of ${run.items.length}` : run.items.length})
+                </h2>
+                {hasFitFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setFitThreshold('')}
+                    className="text-[0.6875rem] font-medium text-[var(--color-text-faint)] transition-colors hover:text-[var(--color-text)]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <div className="mt-2 flex items-center gap-1.5">
+                <span className="text-[0.6875rem] text-[var(--color-text-faint)]">Fit</span>
+                <Select
+                  value={fitOperator}
+                  onChange={(event) => setFitOperator(event.target.value as FitOperator)}
+                  aria-label="Fit score comparison"
+                  className="h-8 w-auto min-w-[3.75rem] text-xs"
+                >
+                  <option value="gte">≥</option>
+                  <option value="gt">&gt;</option>
+                  <option value="lte">≤</option>
+                  <option value="lt">&lt;</option>
+                </Select>
+                <Input
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={100}
+                  value={fitThreshold}
+                  onChange={(event) => setFitThreshold(event.target.value)}
+                  placeholder="any"
+                  aria-label="Fit score threshold"
+                  className="h-8 w-20 text-xs"
+                />
+                <span className="text-[0.6875rem] text-[var(--color-text-faint)]">/ 100</span>
+              </div>
             </div>
 
-            {run.items.map((entry) => (
-              <button
-                key={entry.targetId}
-                type="button"
-                onClick={() => setSelectedTarget(entry.targetId)}
-                className={cn(
-                  'block w-full border-b border-[var(--color-border)] px-4 py-3 text-left transition-colors last:border-b-0',
-                  entry.targetId === item?.targetId
-                    ? 'bg-[var(--color-accent-soft)]'
-                    : 'hover:bg-[var(--color-surface-sunken)]',
-                )}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-medium text-[var(--color-text)]">
-                    {entry.targetName}
-                  </span>
-                  <StepStatusBadge status={entry.status} />
-                </div>
-
-                {/* Step pips: one tick per step, coloured by outcome. Reads at a
-                    glance and needs no legend once you have seen one finish. */}
-                <div className="mt-2 flex gap-1">
-                  {entry.steps.map((step) => (
-                    <Tooltip key={step.key} label={`${step.title}: ${step.status}`}>
-                      <span
-                        className={cn(
-                          'h-1 flex-1 rounded-full',
-                          step.status === 'succeeded' && 'bg-[var(--color-signal)]',
-                          step.status === 'running' && 'animate-working bg-[var(--color-amber)]',
-                          step.status === 'failed' && 'bg-[var(--color-rose)]',
-                          step.status === 'pending' && 'bg-[var(--color-border-strong)]',
-                          step.status === 'skipped' && 'bg-[var(--color-border)]',
+            {visibleItems.length === 0 ? (
+              <EmptyState
+                title={hasFitFilter ? 'No targets match this filter' : 'No targets in this run'}
+                description={
+                  hasFitFilter
+                    ? 'No target has a fit score that meets this threshold yet.'
+                    : 'This run was created without any targets.'
+                }
+                className="py-8"
+              />
+            ) : (
+              visibleItems.map((entry) => {
+                const score = fitScoreOf(entry);
+                return (
+                  <button
+                    key={entry.targetId}
+                    type="button"
+                    onClick={() => setSelectedTarget(entry.targetId)}
+                    className={cn(
+                      'block w-full border-b border-[var(--color-border)] px-4 py-3 text-left transition-colors last:border-b-0',
+                      entry.targetId === item?.targetId
+                        ? 'bg-[var(--color-accent-soft)]'
+                        : 'hover:bg-[var(--color-surface-sunken)]',
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-medium text-[var(--color-text)]">
+                        {entry.targetName}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {score !== null && (
+                          <Tooltip label={`Fit score ${score} of 100`}>
+                            <span
+                              className={cn(
+                                'numeric rounded-[4px] px-1.5 py-0.5 text-[0.625rem] font-semibold',
+                                fitScoreTone(score),
+                              )}
+                            >
+                              {score}
+                            </span>
+                          </Tooltip>
                         )}
-                      />
-                    </Tooltip>
-                  ))}
-                </div>
+                        <StepStatusBadge status={entry.status} />
+                      </div>
+                    </div>
 
-                {entry.error && <p className="mt-1.5 line-clamp-2 text-[0.6875rem] text-[var(--color-rose)]">{entry.error}</p>}
-              </button>
-            ))}
+                    {/* Step pips: one tick per step, coloured by outcome. Reads at a
+                        glance and needs no legend once you have seen one finish. */}
+                    <div className="mt-2 flex gap-1">
+                      {entry.steps.map((step) => (
+                        <Tooltip key={step.key} label={`${step.title}: ${step.status}`}>
+                          <span
+                            className={cn(
+                              'h-1 flex-1 rounded-full',
+                              step.status === 'succeeded' && 'bg-[var(--color-signal)]',
+                              step.status === 'running' && 'animate-working bg-[var(--color-amber)]',
+                              step.status === 'failed' && 'bg-[var(--color-rose)]',
+                              step.status === 'pending' && 'bg-[var(--color-border-strong)]',
+                              step.status === 'skipped' && 'bg-[var(--color-border)]',
+                            )}
+                          />
+                        </Tooltip>
+                      ))}
+                    </div>
+
+                    {entry.error && <p className="mt-1.5 line-clamp-2 text-[0.6875rem] text-[var(--color-rose)]">{entry.error}</p>}
+                  </button>
+                );
+              })
+            )}
           </Panel>
 
           <div className="min-w-0 space-y-5">
-            {item ? <TargetResult key={item.targetId} runId={id} item={item} onSaved={() => mutate()} /> : null}
+            {item ? (
+              <TargetResult key={item.targetId} runId={id} item={item} onSaved={() => mutate()} />
+            ) : (
+              <Panel className="p-8">
+                <EmptyState
+                  title={hasFitFilter ? 'No target matches this filter' : 'No target selected'}
+                  description={
+                    hasFitFilter
+                      ? 'Raise the threshold or clear the filter to see the other targets.'
+                      : 'Pick a target from the list to read its results.'
+                  }
+                  action={
+                    hasFitFilter ? (
+                      <Button size="sm" variant="secondary" onClick={() => setFitThreshold('')}>
+                        Clear filter
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              </Panel>
+            )}
             <EventConsole events={run.events} live={isLive} />
           </div>
         </div>
       </PageBody>
+
+      <RenameRunDialog
+        run={run}
+        open={renaming}
+        onClose={() => setRenaming(false)}
+        onRenamed={(label) => {
+          setRun((current) => (current ? { ...current, label } : current));
+          mutate();
+        }}
+      />
+
+      <DeleteRunDialog
+        run={run}
+        open={deleting}
+        onClose={() => setDeleting(false)}
+        onDeleted={() => router.push('/runs')}
+      />
     </>
   );
 }
@@ -304,10 +459,16 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
  */
 function TargetResult({ runId, item, onSaved }: { runId: string; item: RunItem; onSaved: () => void }) {
   const [tab, setTab] = React.useState(() => {
-    // Open on the thing people actually came for: the finished message.
+    // Open on the fit assessment: the score is what decides whether the rest of
+    // the target is worth reading, and it is the first thing people click over
+    // to. Fall back to the finished message, then any completed step, then the
+    // first step so a run that has not reached analysis still shows something.
+    const analysis = item.steps.find(
+      (s) => s.service === 'analysis' && s.status !== 'pending' && s.status !== 'skipped',
+    );
     const message = [...item.steps].reverse().find((s) => s.status === 'succeeded' && isMessage(s.output));
     const anyDone = item.steps.find((s) => s.status === 'succeeded');
-    return message?.key ?? anyDone?.key ?? item.steps[0]?.key ?? '';
+    return analysis?.key ?? message?.key ?? anyDone?.key ?? item.steps[0]?.key ?? '';
   });
 
   React.useEffect(() => {
@@ -368,6 +529,26 @@ function isMessage(output: unknown): output is { subject: string; body: string }
     typeof (output as Record<string, unknown>).body === 'string' &&
     typeof (output as Record<string, unknown>).subject === 'string'
   );
+}
+
+/**
+ * The fit score a target's analysis step produced, or null when that step has
+ * not succeeded. Kept tolerant of the stored shape: older runs and demo output
+ * are read from the same field, but a missing or non-numeric value must not
+ * silently become zero.
+ */
+function fitScoreOf(item: RunItem): number | null {
+  const step = item.steps.find((s) => s.service === 'analysis' && s.status === 'succeeded');
+  const value = (step?.output as Record<string, unknown> | null | undefined)?.fit_score;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Colour band for a score, matching the verdict wording the analysis uses. */
+function fitScoreTone(score: number): string {
+  if (score >= 80) return 'bg-[var(--color-signal-soft)] text-[var(--color-signal)]';
+  if (score >= 60) return 'bg-[var(--color-accent-soft)] text-[var(--color-accent)]';
+  if (score >= 40) return 'bg-[var(--color-amber-soft)] text-[var(--color-amber)]';
+  return 'bg-[var(--color-rose-soft)] text-[var(--color-rose)]';
 }
 
 function StepPanel({

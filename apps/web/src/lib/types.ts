@@ -373,6 +373,21 @@ export type RunListEntry = Pick<
   'id' | 'label' | 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'profileId' | 'profileName' | 'pipelineName' | 'options' | 'summary'
 >;
 
+export type LlmProvider = 'openai' | 'sovereign';
+
+/** One provider the Settings screen offers, as described by the shared catalog. */
+export interface LlmProviderOption {
+  value: LlmProvider;
+  label: string;
+  hint: string;
+  keyLabel: string;
+  keyHint: string;
+  keyPlaceholder: string;
+  keyUrl: string;
+  defaultModel: string;
+  models: Option[];
+}
+
 export interface ApiKeyState {
   present: boolean;
   source: 'environment' | 'settings' | 'none';
@@ -382,6 +397,11 @@ export interface ApiKeyState {
 
 export interface Settings {
   updatedAt: string;
+  /** The provider every model call uses. One choice for the whole app. */
+  provider: LlmProvider;
+  openaiModel: string;
+  sovereignModel: string;
+  /** Legacy per-stage fields, kept so older workspaces still parse. */
   researchModel: string;
   analysisModel: string;
   outreachModel: string;
@@ -391,7 +411,12 @@ export interface Settings {
   defaultConcurrency: number;
   demoMode: boolean;
   customModels: string[];
+  /** The key belonging to the active provider. */
   apiKey: ApiKeyState;
+  /** Every provider's key state, so the switcher can show both. */
+  providers: Record<LlmProvider, ApiKeyState>;
+  /** The provider and model actually in force, after any dev-engine override. */
+  engine?: { provider: string; model: string };
   demoModeActive: boolean;
   dataDir: string;
 }
@@ -402,6 +427,9 @@ export interface Overview {
   activeRuns: string[];
   demoModeActive: boolean;
   apiKey: ApiKeyState;
+  providers?: Record<LlmProvider, ApiKeyState>;
+  provider?: LlmProvider;
+  engine?: { provider: string; model: string };
 }
 
 export interface ServiceHealth {

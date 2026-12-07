@@ -245,6 +245,7 @@ Hard rules:
 - Every claim about the applicant must come from their profile. Do not upgrade a coursework project into a publication.
 - No flattery, no "I was deeply impressed", no manufactured enthusiasm.
 - No em dashes. No "etc.". No bracketed placeholders in the final text.
+- The applicant attaches only their CV. Never mention a transcript, certificate, portfolio, or any other document, and never claim a document is attached. Always include a brief offer to send the CV.
 - Vary sentence length. Symmetrical, evenly-weighted paragraphs read as machine-written.
 - List every factual claim you made about the target in "claims_used" so the applicant can verify before sending.`,
       userPrompt: `Write the first-contact message.
@@ -273,7 +274,7 @@ STRUCTURE
 3. Two or three sentences of substance: reference one specific piece of the target's work, and connect it to something the applicant has actually done. Use the talking points from the fit analysis.
 4. One sentence on what the applicant would bring.
 5. A clear, single ask: supervision, a place, funding, or a short conversation. Match the ask to what the target actually is.
-6. A short close offering to send documents, and a signature using the applicant's real name and links.
+6. A short close offering to send the CV, and a signature using the applicant's real name and links.
 
 Write it. Then count the words and report the count honestly.`,
     }),
@@ -290,6 +291,8 @@ Write it. Then count the words and report the count honestly.`,
       systemPrompt: `You are an editor. You improve a draft message without inventing anything new.
 
 You cut filler, fix awkward phrasing, and make sure the ask is unmistakable. You never add a fact that is not already in the draft or in the research provided. If the draft contains a claim you cannot trace, you remove it and note that in "changes_made".
+
+The applicant sends only a CV. If the draft mentions a transcript, a certificate, a portfolio, or any other document, or says a document is attached, remove that mention or replace it with an offer to send the CV, and note the change. If the draft has no offer to send the CV, add one.
 
 Keep the applicant's voice. An over-polished message reads as machine-written and gets ignored.`,
       userPrompt: `Review and tighten this draft.
@@ -314,6 +317,7 @@ Target length: about {{options.wordCount}} words
 CHECKLIST
 - Is every claim about the target traceable to the research? Remove any that is not.
 - Is the ask stated in one clear sentence?
+- Does the message mention only the CV, with no transcript or attachment claim?
 - Are there placeholders, em dashes, or filler phrases left? Remove them.
 - Does it read like a person wrote it in one sitting?
 - Is it close to the target length?
@@ -434,7 +438,7 @@ export function buildDefaultPipelines(createdAt, makeId) {
           description: 'Remove filler and unverifiable claims',
           promptKey: 'outreach.review',
           service: 'outreach',
-          optional: true,
+          optional: false,
         }),
       ],
     },

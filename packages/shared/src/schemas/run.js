@@ -83,6 +83,11 @@ export const runSchema = z.object({
   error: trimmed.nullable().default(null),
 });
 
+/** Fields a client may change on an existing run. */
+export const runPatchSchema = z.object({
+  label: trimmed.min(1, 'Give the run a name').max(200),
+});
+
 export const runInputSchema = z.object({
   profileId: trimmed.min(1, 'Choose an applicant'),
   pipelineId: trimmed.min(1, 'Choose a pipeline'),
@@ -118,7 +123,13 @@ export function addUsage(a, b) {
  * @returns {number}
  */
 export function estimateCostUsd(usage) {
-  const price = MODEL_PRICING[usage.model ?? ''] ?? MODEL_PRICING.default;
+  // Usage labels carry the engine suffix ("… (sovereign)", "… (demo)"). Strip
+  // it before looking up a price, or every dev-engine step falls through to the
+  // generic default and shows a spend that never happened.
+  const base = String(usage.model ?? '')
+    .replace(/\s+\((?:demo|gemini|sovereign|opencode)\)$/i, '')
+    .trim();
+  const price = MODEL_PRICING[base] ?? (base.startsWith('SovereignEG/') ? { input: 0, output: 0 } : MODEL_PRICING.default);
   const input = (usage.promptTokens / 1_000_000) * price.input;
   const output = ((usage.completionTokens + (usage.reasoningTokens ?? 0)) / 1_000_000) * price.output;
   return Number((input + output).toFixed(4));

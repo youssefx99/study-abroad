@@ -44,6 +44,8 @@ export default function TargetsPage() {
   const [editing, setEditing] = React.useState<Target | null>(null);
   const [adding, setAdding] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
+  const [removing, setRemoving] = React.useState<Target | null>(null);
+  const [removeBusy, setRemoveBusy] = React.useState(false);
 
   const query = new URLSearchParams();
   if (search.trim()) query.set('search', search.trim());
@@ -85,6 +87,22 @@ export default function TargetsPage() {
       setSelected([]);
     } catch (err) {
       toast.error('Could not delete', err instanceof ApiError ? err.message : 'Unexpected error');
+    }
+  };
+
+  const removeTarget = async () => {
+    if (!removing) return;
+    setRemoveBusy(true);
+    try {
+      await api.delete(`/api/targets/${removing.id}`);
+      await mutate();
+      setSelected((current) => current.filter((id) => id !== removing.id));
+      toast.success('Deleted', removing.name);
+      setRemoving(null);
+    } catch (err) {
+      toast.error('Could not delete', err instanceof ApiError ? err.message : 'Unexpected error');
+    } finally {
+      setRemoveBusy(false);
     }
   };
 
@@ -303,6 +321,16 @@ export default function TargetsPage() {
                     <Button variant="ghost" size="iconSm" onClick={() => setEditing(target)} aria-label={`Edit ${target.name}`}>
                       <Pencil />
                     </Button>
+
+                    <Button
+                      variant="dangerGhost"
+                      size="iconSm"
+                      onClick={() => setRemoving(target)}
+                      aria-label={`Delete ${target.name}`}
+                      title="Delete target"
+                    >
+                      <Trash2 />
+                    </Button>
                   </div>
                 </div>
               ))}
@@ -322,6 +350,27 @@ export default function TargetsPage() {
       />
 
       <ImportDialog open={importing} onClose={() => setImporting(false)} onImported={() => mutate()} />
+
+      <Dialog open={Boolean(removing)} onOpenChange={(next) => !next && setRemoving(null)}>
+        <DialogContent title="Delete target" description="This cannot be undone.">
+          <DialogBody>
+            <p className="text-sm leading-relaxed text-[var(--color-text-muted)]">
+              Delete <span className="font-medium text-[var(--color-text)]">{removing?.name}</span> from your list? Runs that
+              already used it keep the results they produced.
+            </p>
+          </DialogBody>
+
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="ghost">Keep it</Button>
+            </DialogClose>
+            <Button variant="danger" onClick={removeTarget} loading={removeBusy}>
+              <Trash2 />
+              Delete target
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

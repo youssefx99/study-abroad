@@ -90,7 +90,7 @@ function RunWizard() {
   // What the last "Select all" click left out. Select-all deliberately skips
   // targets that have already been run, and this is how the picker says so.
   const [selectAllSkipped, setSelectAllSkipped] = React.useState(0);
-  const keyState = useApiKeyState();
+  const keyState = useApiKeyState(settings?.provider ?? 'openai');
 
   const [options, setOptions] = React.useState({
     language: 'en',
@@ -632,7 +632,7 @@ function RunWizard() {
 
                 {CLOUD_MODE && !keyState.present && (
                   <div className="rounded-[var(--radius-panel)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4">
-                    <ApiKeyCard compact />
+                    <ApiKeyCard compact provider={settings?.provider ?? 'openai'} />
                   </div>
                 )}
 

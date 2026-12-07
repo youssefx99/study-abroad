@@ -14,6 +14,7 @@ import {
   getErrorMessage,
   runSchema,
   runInputSchema,
+  runPatchSchema,
   runOptionsSchema,
   summariseRun,
   settingsSchema,
@@ -23,7 +24,8 @@ import {
   profileSchema,
   targetSchema,
 } from '@flow/shared';
-import { isOpencodeEngine, isGeminiEngine, assertGeminiDataPolicy } from '@flow/llm';
+import { assertGeminiDataPolicy } from '@flow/llm';
+import { resolveEngineSelection, invalidateApiKeyCache } from '@flow/llm/secrets';
 import { executeRun } from './runner.js';
 
 /**
@@ -102,24 +104,29 @@ async function patchItem(runId, targetId, updater) {
 // Settings and the API key
 // --------------------------------------------------------------------------
 
-/** @returns {Promise<string>} */
-async function readStoredKey() {
-  if (!existsSync(SECRETS_FILE)) return '';
+const KEY_FIELDS = { openai: 'openaiApiKey', sovereign: 'sovereignApiKey' };
+const ENV_KEYS = { openai: 'OPENAI_API_KEY', sovereign: 'SOVEREIGN_API_KEY' };
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+/** @returns {Promise<Record<string, string>>} */
+async function readStoredSecrets() {
+  if (!existsSync(SECRETS_FILE)) return {};
   try {
     const parsed = JSON.parse(await readFile(SECRETS_FILE, 'utf-8'));
-    return typeof parsed?.openaiApiKey === 'string' ? parsed.openaiApiKey : '';
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    return '';
+    return {};
   }
 }
 
 /**
  * The key is never returned by any endpoint — only whether one exists, where it
  * came from, and a masked hint so the user can tell which key is stored.
+ * @param {'openai' | 'sovereign'} provider
  */
-async function describeKey() {
-  const fromEnv = process.env.OPENAI_API_KEY?.trim() ?? '';
-  const stored = await readStoredKey();
+async function describeKey(provider) {
+  const fromEnv = process.env[ENV_KEYS[provider]]?.trim() ?? '';
+  const stored = String((await readStoredSecrets())[KEY_FIELDS[provider]] ?? '').trim();
   const effective = fromEnv || stored;
 
   return {
@@ -132,113 +139,170 @@ async function describeKey() {
   };
 }
 
+/** @returns {Promise<Record<'openai' | 'sovereign', Awaited<ReturnType<typeof describeKey>>>>} */
+async function describeKeys() {
+  return {
+    openai: await describeKey('openai'),
+    sovereign: await describeKey('sovereign'),
+  };
+}
+
+/**
+ * One settings payload for both the settings screen and the dashboard, so the
+ * active provider, its key, and demo mode can never disagree.
+ * @param {Awaited<ReturnType<typeof settingsStore.read>>} settings
+ */
+async function settingsPayload(settings) {
+  const providers = await describeKeys();
+  const selection = await resolveEngineSelection();
+
+  return {
+    ...settings,
+    // `apiKey` stays the key for the provider in use, which is what every
+    // existing screen already reads. `providers` carries both for the switcher.
+    apiKey: providers[settings.provider],
+    providers,
+    demoModeActive: settings.demoMode || !selection.hasCredential,
+    engine: { provider: selection.provider, model: selection.model },
+    dataDir: DATA_DIR,
+  };
+}
+
+/**
+ * Workspaces written before the provider switch existed have no `provider`
+ * field. Seed it from FLOW_LLM_ENGINE once, so a deployment already running on
+ * SovereignEG keeps doing so after the upgrade instead of silently switching to
+ * OpenAI (which has no key).
+ */
+const settingsMigration = (async () => {
+  try {
+    if (!existsSync(SETTINGS_FILE)) return;
+    const raw = JSON.parse(await readFile(SETTINGS_FILE, 'utf-8'));
+    if (raw?.provider === 'openai' || raw?.provider === 'sovereign') return;
+
+    const envEngine = process.env.FLOW_LLM_ENGINE?.trim().toLowerCase();
+    const provider = envEngine === 'sovereign' ? 'sovereign' : 'openai';
+    await settingsStore.update((current) => settingsSchema.parse({ ...current, provider }));
+    logger.info(`settings: provider seeded as ${provider}`);
+  } catch (error) {
+    logger.warn(`settings: could not seed the provider (${getErrorMessage(error)}); continuing with defaults.`);
+  }
+})();
+
+const PROVIDER_LABELS = { openai: 'OpenAI', sovereign: 'SovereignEG', gemini: 'Gemini', opencode: 'OpenCode' };
+
 app.get(
   '/settings',
   route(async (_req, res) => {
+    await settingsMigration;
     const settings = await settingsStore.read();
-    const apiKey = await describeKey();
-
-    res.json(
-      ok({
-        ...settings,
-        apiKey,
-        // The dev engines carry their own credential (the local OpenCode
-        // client, or the Gemini key), so a missing OpenAI key does not force
-        // demo mode there.
-        demoModeActive: settings.demoMode || (!apiKey.present && !isOpencodeEngine() && !isGeminiEngine()),
-        dataDir: DATA_DIR,
-      }),
-    );
+    res.json(ok(await settingsPayload(settings)));
   }),
 );
 
 app.patch(
   '/settings',
   route(async (req, res) => {
+    await settingsMigration;
     const patch = settingsPatchSchema.parse(req.body ?? {});
     const updated = await settingsStore.update((current) =>
       settingsSchema.parse({ ...current, ...patch, updatedAt: now() }),
     );
 
-    const apiKey = await describeKey();
-    res.json(
-      ok({
-        ...updated,
-        apiKey,
-        demoModeActive: updated.demoMode || (!apiKey.present && !isOpencodeEngine() && !isGeminiEngine()),
-        dataDir: DATA_DIR,
-      }),
-    );
+    res.json(ok(await settingsPayload(updated)));
   }),
 );
 
 app.put(
   '/settings/api-key',
   route(async (req, res) => {
-    if (process.env.OPENAI_API_KEY?.trim()) {
-      throw new AppError('The API key is set by the environment, so it cannot be changed here. Edit your .env file instead.', 409);
+    const { apiKey, provider } = apiKeyInputSchema.parse(req.body ?? {});
+
+    if (process.env[ENV_KEYS[provider]]?.trim()) {
+      throw new AppError(
+        `The ${PROVIDER_LABELS[provider]} key is set by the environment, so it cannot be changed here. Edit your .env file instead.`,
+        409,
+      );
     }
 
-    const { apiKey } = apiKeyInputSchema.parse(req.body ?? {});
-
+    const existing = await readStoredSecrets();
     await mkdir(DATA_DIR, { recursive: true });
     // Owner-only: on a shared machine the default umask would leave a plaintext
-    // key readable by every other local account.
-    await writeFile(SECRETS_FILE, JSON.stringify({ openaiApiKey: apiKey, updatedAt: now() }, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
+    // key readable by every other local account. The other provider's key is
+    // kept, so switching back and forth does not lose it.
+    await writeFile(
+      SECRETS_FILE,
+      JSON.stringify({ ...existing, [KEY_FIELDS[provider]]: apiKey, updatedAt: now() }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
 
-    logger.info('API key updated');
-    res.json(ok(await describeKey()));
+    invalidateApiKeyCache();
+    logger.info(`${PROVIDER_LABELS[provider]} API key updated`);
+    res.json(ok(await describeKeys()));
   }),
 );
 
 app.delete(
   '/settings/api-key',
-  route(async (_req, res) => {
-    if (process.env.OPENAI_API_KEY?.trim()) {
-      throw new AppError('The API key comes from the environment. Remove it from your .env file to clear it.', 409);
+  route(async (req, res) => {
+    const provider = String(req.query.provider ?? req.body?.provider ?? 'openai') === 'sovereign' ? 'sovereign' : 'openai';
+
+    if (process.env[ENV_KEYS[provider]]?.trim()) {
+      throw new AppError(
+        `The ${PROVIDER_LABELS[provider]} key comes from the environment. Remove it from your .env file to clear it.`,
+        409,
+      );
     }
 
-    if (existsSync(SECRETS_FILE)) {
-      await writeFile(SECRETS_FILE, JSON.stringify({ openaiApiKey: '', updatedAt: now() }, null, 2), {
-        encoding: 'utf-8',
-        mode: 0o600,
-      });
-    }
+    const existing = await readStoredSecrets();
+    await writeFile(
+      SECRETS_FILE,
+      JSON.stringify({ ...existing, [KEY_FIELDS[provider]]: '', updatedAt: now() }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
 
-    logger.info('API key cleared');
-    res.json(ok(await describeKey()));
+    invalidateApiKeyCache();
+    logger.info(`${PROVIDER_LABELS[provider]} API key cleared`);
+    res.json(ok(await describeKeys()));
   }),
 );
 
 /**
- * Verifies the stored key with the cheapest possible live call, so the user
- * finds out the key is wrong on the settings page rather than forty targets
- * into a run.
+ * Verifies the active provider's key with the cheapest possible live call, so
+ * the user finds out the key is wrong on the settings page rather than forty
+ * targets into a run.
  */
 app.post(
   '/settings/api-key/test',
   route(async (_req, res) => {
-    const { resolveApiKey, invalidateApiKeyCache } = await import('@flow/llm/secrets');
+    await settingsMigration;
     invalidateApiKeyCache();
-    const key = await resolveApiKey();
+    const selection = await resolveEngineSelection();
+    const label = PROVIDER_LABELS[selection.provider];
 
-    if (!key) {
-      res.json(ok({ ok: false, message: 'No API key is configured. Flow is running in demo mode.' }));
+    // OpenCode carries its own credential, so it can be tested without a key.
+    if (selection.provider !== 'opencode' && !selection.apiKey) {
+      res.json(
+        ok({
+          ok: false,
+          message: `No ${label} API key is configured for "${selection.model}". Add one above, or Flow stays in demo mode.`,
+          provider: selection.provider,
+          model: selection.model,
+        }),
+      );
       return;
     }
-
-    const settings = await settingsStore.read();
 
     try {
       const { runPrompt } = await import('@flow/llm');
       const result = await runPrompt({
         userPrompt: 'Reply with the single word: ready',
-        config: { model: settings.analysisModel, temperature: null, reasoningEffort: null, maxOutputTokens: 16, webSearch: false },
+        config: { model: selection.model, temperature: null, reasoningEffort: null, maxOutputTokens: 16, webSearch: false },
         outputSchema: null,
-        apiKey: key,
+        apiKey: selection.apiKey,
+        provider: selection.provider,
+        model: selection.model,
+        baseUrl: selection.baseUrl,
         demoMode: false,
         logger,
       });
@@ -246,12 +310,13 @@ app.post(
       res.json(
         ok({
           ok: true,
-          message: `The key works. "${settings.analysisModel}" answered in ${result.usage.totalTokens} tokens.`,
-          model: settings.analysisModel,
+          message: `${label} works. "${selection.model}" answered in ${result.usage.totalTokens} tokens.`,
+          provider: selection.provider,
+          model: selection.model,
         }),
       );
     } catch (error) {
-      res.json(ok({ ok: false, message: getErrorMessage(error) }));
+      res.json(ok({ ok: false, message: getErrorMessage(error), provider: selection.provider, model: selection.model }));
     }
   }),
 );
@@ -333,7 +398,7 @@ app.post(
     }
     if (!targets.length) throw new AppError('None of the selected targets could be loaded.', 422);
 
-    const { present: hasKey } = await describeKey();
+    const selection = await resolveEngineSelection();
 
     const options = runOptionsSchema.parse({
       concurrency: settings.defaultConcurrency,
@@ -341,19 +406,16 @@ app.post(
       tone: settings.defaultTone,
       wordCount: settings.defaultWordCount,
       ...(input.options ?? {}),
-      // Demo mode is forced when there is no key: a run that silently produced
-      // nothing would be far more confusing than one labelled as a demo. The
-      // dev-only engines carry their own credentials, so they are not forced.
-      demoMode:
-        Boolean(input.options?.demoMode) ||
-        settings.demoMode ||
-        (!hasKey && !isOpencodeEngine() && !isGeminiEngine()),
+      // Demo mode is forced when the selected provider has no credential: a run
+      // that silently produced nothing would be far more confusing than one
+      // labelled as a demo. OpenCode carries its own, so it is never forced.
+      demoMode: Boolean(input.options?.demoMode) || settings.demoMode || !selection.hasCredential,
     });
 
     // The Gemini free tier may use prompts to improve Google products, so real
     // applicant data must be opted in. Seeded profiles carry the "sample" tag.
     // Demo runs send no data, so they are not blocked.
-    if (isGeminiEngine() && !options.demoMode) assertGeminiDataPolicy(profile);
+    if (selection.provider === 'gemini' && !options.demoMode) assertGeminiDataPolicy(profile);
 
     const createdAt = now();
     const run = runSchema.parse({
@@ -483,6 +545,21 @@ app.post(
   }),
 );
 
+/**
+ * Renames a run.
+ *
+ * The label is the only editable field on purpose: options and results are the
+ * record of what happened, and rewriting them would make the history lie.
+ */
+app.patch(
+  '/runs/:id',
+  route(async (req, res) => {
+    const { label } = runPatchSchema.parse(req.body ?? {});
+    const updated = await patchRun(req.params.id, (run) => ({ ...run, label }));
+    res.json(ok({ ...updated, summary: summariseRun(updated), live: active.has(updated.id) }));
+  }),
+);
+
 app.delete(
   '/runs/:id',
   route(async (req, res) => {
@@ -587,7 +664,7 @@ app.get(
   route(async (_req, res) => {
     const allRuns = (await runs.readAll()).map(hydrate);
     const settings = await settingsStore.read();
-    const apiKey = await describeKey();
+    const payload = await settingsPayload(settings);
 
     const totals = allRuns.reduce(
       (acc, run) => {
@@ -619,8 +696,11 @@ app.get(
             summary: summariseRun(run),
           })),
         activeRuns: [...active.keys()],
-        demoModeActive: settings.demoMode || (!apiKey.present && !isOpencodeEngine() && !isGeminiEngine()),
-        apiKey,
+        demoModeActive: payload.demoModeActive,
+        apiKey: payload.apiKey,
+        providers: payload.providers,
+        provider: payload.provider,
+        engine: payload.engine,
       }),
     );
   }),

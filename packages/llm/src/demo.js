@@ -147,7 +147,7 @@ function valueFor(key, spec, ctx, pick, depth = 0) {
       '',
       `This paragraph is where the live system quotes specific recent work and connects it to the applicant's own projects. In demo mode there is nothing real to quote, so it stays generic on purpose.`,
       '',
-      'I would be glad to send a full CV and transcripts, and I am happy to arrange a short call at your convenience.',
+      'I would be glad to send my CV, and I am happy to arrange a short call at your convenience.',
       '',
       'With thanks for your time,',
       ctx.applicant || '[Applicant name]',

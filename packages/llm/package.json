@@ -9,6 +9,7 @@
     "./executor": "./src/executor.js",
     "./secrets": "./src/secrets.js",
     "./demo": "./src/demo.js",
+    "./chat-completions": "./src/chat-completions.js",
     "./opencode": "./src/opencode.js"
   },
   "dependencies": {

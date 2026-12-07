@@ -1,8 +1,8 @@
 import { createService, finaliseService, listen, route } from '@flow/service-kit';
 import { ok, AppError, getErrorMessage, renderTemplate, extractVariables, resolveModelConfig } from '@flow/shared';
-import { searchWeb, renderSearchResults } from '@flow/search';
-import { runPrompt, isOpencodeEngine, isGeminiEngine, describeEngineModel } from './index.js';
-import { resolveApiKey } from './secrets.js';
+import { searchWeb, extractPages, renderSearchResults, renderPageEvidence } from '@flow/search';
+import { runPrompt, describeEngineModel } from './index.js';
+import { resolveEngineSelection } from './secrets.js';
 
 /**
  * Builds a stage service.
@@ -47,46 +47,72 @@ export function createExecutorService({ name, port, defaultModel, description })
       }
 
       // Decided from code, not from the request: a stored prompt from an older
-      // workspace must not be able to send a rejected parameter.
-      const config = resolveModelConfig(step.config);
+      // workspace must not be able to send a rejected parameter, and the model
+      // must be the one chosen under Settings rather than a hardcoded default.
+      const selection = await resolveEngineSelection();
+      const config = { ...resolveModelConfig(step.config), model: selection.model };
 
       const system = renderTemplate(step.systemPrompt ?? '', context);
       const user = renderTemplate(step.userPrompt, context);
       const missingVariables = [...new Set([...system.missing, ...user.missing])];
 
-      const apiKey = await resolveApiKey();
-      // The dev engines carry their own credential (the local OpenCode client,
-      // or the Gemini key in the environment), so a missing OpenAI key does
-      // not force demo mode there.
-      const demoMode = Boolean(runtime.demoMode) || (!isOpencodeEngine() && !isGeminiEngine() && !apiKey);
+      // The selected provider is the one that answers, so its credential is the
+      // one that matters. A provider with no key is a demo, not a run that
+      // fails forty targets in.
+      const demoMode = Boolean(runtime.demoMode) || !selection.hasCredential;
 
       // The engine label, not the step's stored OpenAI id: under a dev engine
       // that id never runs, and a log claiming otherwise sends people looking
       // in the wrong place.
-      const engineLabel = demoMode ? 'demo' : describeEngineModel(config.model);
+      const engineLabel = demoMode ? 'demo' : describeEngineModel(config.model, selection.provider);
       logger.info(
         `${step.key} -> ${engineLabel}${config.webSearch ? ' +web' : ''}` +
           `${missingVariables.length ? ` [${missingVariables.length} empty variables]` : ''}`,
       );
 
       // Search is done by Flow, not by the model: the dev engines (OpenCode's
-      // one-shot endpoint, Gemini's free tier) cannot run provider tools, so
-      // live results go into the prompt as evidence. The OpenAI path keeps its
-      // native web search, and demo output never searches.
-      let searched = false;
-      if (config.webSearch && (isOpencodeEngine() || isGeminiEngine()) && !demoMode) {
-        const searchQuery = [context?.target?.name, context?.target?.organization].filter(Boolean).join(' ').trim();
+      // one-shot endpoint, and the free Chat Completions providers) cannot run
+      // provider tools, so live evidence goes into the prompt. The OpenAI path
+      // keeps its native web search, and demo output never searches.
+      //
+      // The target's own links are read first: a search for the name can miss
+      // the faculty page or return only a snippet, and a research step that
+      // never saw the page will correctly refuse to verify the target. A
+      // search then runs for recent work the links do not cover.
+      let liveEvidence = false;
+      if (config.webSearch && selection.provider !== 'openai' && !demoMode) {
+        const target = context?.target ?? {};
+        const links = Array.isArray(target.links)
+          ? target.links.map((link) => (typeof link === 'string' ? link : link?.url)).filter(Boolean)
+          : [];
+        const searchQuery = [target.name, target.organization].filter(Boolean).join(' ').trim();
+
+        if (links.length) {
+          try {
+            const pages = await extractPages(links, { maxPages: 3 });
+            if (pages.length) {
+              user.text += renderPageEvidence(pages);
+              liveEvidence = true;
+              logger.info(`${step.key} +pages: read ${pages.length} of ${links.length} target link${links.length === 1 ? '' : 's'}`);
+            } else {
+              logger.warn(`${step.key} could not read any of the target's links; relying on search only.`);
+            }
+          } catch (error) {
+            logger.warn(`${step.key} link extraction failed (${getErrorMessage(error)}); continuing.`);
+          }
+        }
+
         if (searchQuery) {
           try {
             const results = await searchWeb(searchQuery, { maxResults: 5 });
             user.text += renderSearchResults(searchQuery, results);
-            searched = true;
+            liveEvidence = true;
             logger.info(`${step.key} +search: "${searchQuery}" -> ${results.length} results`);
           } catch (error) {
             logger.warn(`${step.key} web search failed (${getErrorMessage(error)}); continuing without search.`);
           }
-        } else {
-          logger.warn(`${step.key} asked for web search, but no target name was available to build a query; continuing without.`);
+        } else if (!links.length) {
+          logger.warn(`${step.key} asked for web search, but had no target name or links to work from; continuing without.`);
         }
       }
 
@@ -95,10 +121,13 @@ export function createExecutorService({ name, port, defaultModel, description })
         userPrompt: user.text,
         // The executor satisfied the search requirement itself, so the model
         // call must not log a misleading "ran without search" warning.
-        config: searched ? { ...config, webSearch: false } : config,
+        config: liveEvidence ? { ...config, webSearch: false } : config,
         outputSchema: step.outputSchema ?? null,
         schemaName: String(step.key ?? name).replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60) || 'structured_output',
-        apiKey,
+        apiKey: selection.apiKey,
+        provider: selection.provider,
+        model: selection.model,
+        baseUrl: selection.baseUrl,
         demoMode,
         demoSeed: `${context?.target?.id ?? ''}:${step.key ?? ''}`,
         // Explicit hints beat parsing them back out of the rendered prompt,

@@ -12,6 +12,7 @@ data/secrets.json
 # runtime data store (seeded on first run)
 **/data/*.json
 !data/.gitkeep
+contacts/
 
 # next.js
 apps/web/.next/

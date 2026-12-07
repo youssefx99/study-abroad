@@ -138,8 +138,11 @@ export const STEP_STATUSES = ['pending', 'running', 'succeeded', 'failed', 'skip
  * Unknown models fall back to `default`, and the UI labels the figure as an
  * estimate so nobody mistakes it for a bill.
  */
-/** The model every prompt uses. Not surfaced in the UI — there is no choice to make. */
+/** The model every prompt uses on OpenAI. */
 export const DEFAULT_MODEL = 'gpt-5.4-mini-2026-03-17';
+
+/** The model the SovereignEG engine uses unless the user picks another. */
+export const DEFAULT_SOVEREIGN_MODEL = 'SovereignEG/Qwen3.8-27B-FP8';
 
 export const MODEL_PRICING = {
   'gpt-5.1': { input: 1.25, output: 10 },
@@ -148,6 +151,9 @@ export const MODEL_PRICING = {
   'gpt-5-nano': { input: 0.05, output: 0.4 },
   'o3-deep-research': { input: 10, output: 40 },
   'gpt-5.4-mini-2026-03-17': { input: 0.25, output: 2 },
+  // SovereignEG's Student plan is a flat free allowance, so the estimate is
+  // zero rather than a guessed per-token price.
+  'SovereignEG/Qwen3.8-27B-FP8': { input: 0, output: 0 },
   default: { input: 1, output: 4 },
 };
 
@@ -158,6 +164,44 @@ export const MODEL_SUGGESTIONS = [
   { value: 'gpt-5-nano', label: 'gpt-5-nano', hint: 'Cheapest; short structured tasks only' },
   { value: 'o3-deep-research', label: 'o3-deep-research', hint: 'Deepest web research; slow and expensive' },
 ];
+
+/**
+ * The providers a user can switch between under Settings.
+ *
+ * The value is what the settings record stores and what the executor uses to
+ * choose an engine. Everything provider-specific the UI needs — label, where to
+ * get a key, the key's shape, the model list — lives here so both deployment
+ * shapes render the same chooser.
+ */
+export const LLM_PROVIDERS = [
+  {
+    value: 'openai',
+    label: 'OpenAI (GPT)',
+    hint: 'The paid OpenAI API. The strongest drafting and the only engine with native web search.',
+    keyLabel: 'OpenAI API key',
+    keyHint: 'Create one at platform.openai.com/api-keys. It starts with sk-.',
+    keyPlaceholder: 'sk-...',
+    keyUrl: 'https://platform.openai.com/api-keys',
+    defaultModel: DEFAULT_MODEL,
+    models: MODEL_SUGGESTIONS,
+  },
+  {
+    value: 'sovereign',
+    label: 'SovereignEG',
+    hint: 'SovereignEG’s own GPUs on the Student plan. Free daily allowance; resets at 00:00 Cairo time.',
+    keyLabel: 'SovereignEG API key',
+    keyHint: 'Create one at sovereigneg.com under Dashboard → Keys.',
+    keyPlaceholder: 'sk-...',
+    keyUrl: 'https://sovereigneg.com',
+    defaultModel: DEFAULT_SOVEREIGN_MODEL,
+    models: [{ value: DEFAULT_SOVEREIGN_MODEL, label: DEFAULT_SOVEREIGN_MODEL, hint: 'Qwen3.8, served by SovereignEG' }],
+  },
+];
+
+/** The default model for each selectable provider. */
+export const PROVIDER_DEFAULTS = Object.fromEntries(
+  LLM_PROVIDERS.map((provider) => [provider.value, provider.defaultModel]),
+);
 
 export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high'];
 
