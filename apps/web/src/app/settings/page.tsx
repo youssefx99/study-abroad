@@ -11,15 +11,30 @@ import { api, fetcher, ApiError, CLOUD_MODE } from '@/lib/api';
 import { ApiKeyCard } from '@/components/api-key-card';
 import { exportWorkspace, clearWorkspace, workspaceSize } from '@/lib/cloud/store';
 import { downloadFile } from '@/lib/utils';
-import type { Settings, Meta, HealthReport, LlmProvider, LlmProviderOption, EmailSettings } from '@/lib/types';
+import type { Settings, Meta, HealthReport, LlmProvider, LlmProviderOption, EmailMethod, EmailSettings } from '@/lib/types';
 import { cn, formatDuration } from '@/lib/utils';
+import { mailBridgeScript, generateBridgeSecret } from '@/lib/mail-bridge-script';
 import { Button } from '@/components/ui/button';
 import { Field, Input, Select, ComboInput } from '@/components/ui/field';
 import { Panel, PanelHeader, Tabs, TabsList, TabsTrigger, TabsContent, Badge, Notice, SwitchRow } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
-import { PageBody, PageHeader, LoadingBlock, ErrorBlock } from '@/components/shared';
+import { PageBody, PageHeader, LoadingBlock, ErrorBlock, CopyButton } from '@/components/shared';
 
 const PROVIDERS = LLM_PROVIDERS as unknown as LlmProviderOption[];
+
+/** How the two connection types are described on the email panel. */
+const EMAIL_METHODS: { value: EmailMethod; label: string; hint: string }[] = [
+  {
+    value: 'app-password',
+    label: 'Personal Gmail',
+    hint: 'A Gmail app password. Google only issues these to accounts it does not manage.',
+  },
+  {
+    value: 'apps-script',
+    label: 'University or work Gmail',
+    hint: 'A small script you deploy once inside your own account. Works when the admin blocks app passwords.',
+  },
+];
 
 function providerMeta(value: LlmProvider): LlmProviderOption {
   return PROVIDERS.find((entry) => entry.value === value) ?? PROVIDERS[0];
@@ -578,9 +593,12 @@ function EmailPanel() {
   const toast = useToast();
   const { data, error, isLoading, mutate } = useSWR<EmailSettings>('/api/settings/email', fetcher);
 
+  const [method, setMethod] = React.useState<EmailMethod>('app-password');
   const [address, setAddress] = React.useState('');
   const [fromName, setFromName] = React.useState('');
   const [password, setPassword] = React.useState('');
+  const [bridgeUrl, setBridgeUrl] = React.useState('');
+  const [secret, setSecret] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [removing, setRemoving] = React.useState(false);
@@ -588,9 +606,19 @@ function EmailPanel() {
 
   React.useEffect(() => {
     if (!data) return;
+    setMethod(data.method);
     setAddress(data.address);
     setFromName(data.fromName);
-  }, [data?.address, data?.fromName]);
+  }, [data?.method, data?.address, data?.fromName]);
+
+  // The script has to carry the same secret as the field, so make one as soon
+  // as the bridge is selected and no secret is stored yet. A saved secret is
+  // never shown again; generating a new one means a matching script too.
+  React.useEffect(() => {
+    if (method === 'apps-script' && !secret && !data?.bridge.secretPresent) {
+      setSecret(generateBridgeSecret());
+    }
+  }, [method, secret, data?.bridge.secretPresent]);
 
   if (CLOUD_MODE) {
     return (
@@ -614,27 +642,56 @@ function EmailPanel() {
     return <LoadingBlock label="Checking the email connection" />;
   }
 
+  // The test endpoint checks the saved method, not an unsaved card selection.
+  // A saved bridge has to be tested once before Send appears, because only the
+  // script knows which account it runs as.
+  const canTest = data.method === 'apps-script' ? data.bridge.present && data.bridge.secretPresent : data.ready;
+  const script = secret ? mailBridgeScript(secret) : '';
+
   const save = async () => {
-    if (!address.trim()) {
-      toast.error('Add your Gmail address', 'That is the account the message is sent from.');
+    if (method === 'app-password') {
+      if (!address.trim()) {
+        toast.error('Add your Gmail address', 'That is the account the message is sent from.');
+        return;
+      }
+      if (!data.appPassword.present && !password.trim()) {
+        toast.error('Add an app password', 'Gmail needs a 16-character app password to send on your behalf.');
+        return;
+      }
+    } else if (!bridgeUrl.trim() && !data.bridge.present) {
+      toast.error('Paste the web app URL', 'It is shown after you deploy the script and ends with /exec.');
       return;
-    }
-    if (!data.appPassword.present && !password.trim()) {
-      toast.error('Add an app password', 'Gmail needs a 16-character app password to send on your behalf.');
+    } else if (!secret.trim() && !data.bridge.secretPresent) {
+      toast.error('Add the shared secret', 'Use the one that appears at the top of the script.');
       return;
     }
 
     setSaving(true);
     try {
       const saved = await api.put<EmailSettings>('/api/settings/email', {
-        emailAddress: address.trim(),
+        method,
         emailFromName: fromName.trim(),
-        ...(password.trim() ? { appPassword: password } : {}),
+        ...(method === 'app-password'
+          ? {
+              emailAddress: address.trim(),
+              ...(password.trim() ? { appPassword: password } : {}),
+            }
+          : {
+              ...(bridgeUrl.trim() ? { appsScriptUrl: bridgeUrl.trim() } : {}),
+              ...(secret.trim() ? { appsScriptSecret: secret.trim() } : {}),
+            }),
       });
       setPassword('');
+      setBridgeUrl('');
+      setSecret('');
       setTestResult(null);
       await mutate(saved, false);
-      toast.success('Gmail connection saved', 'Test it below to confirm Gmail accepts the password.');
+      toast.success(
+        method === 'apps-script' ? 'Script saved' : 'Gmail connection saved',
+        method === 'apps-script'
+          ? 'Test it below so Flow learns which account the script runs as.'
+          : 'Test it below to confirm Gmail accepts the password.',
+      );
     } catch (err) {
       toast.error('Could not save the connection', err instanceof ApiError ? err.message : 'Unexpected error');
     } finally {
@@ -660,9 +717,11 @@ function EmailPanel() {
     try {
       await api.delete('/api/settings/email');
       setPassword('');
+      setBridgeUrl('');
+      setSecret('');
       setTestResult(null);
       await mutate();
-      toast.success('Gmail disconnected', 'Flow will not send until you connect an account again.');
+      toast.success('Sending disconnected', 'Flow will not send until you connect an account again.');
     } catch (err) {
       toast.error('Could not disconnect', err instanceof ApiError ? err.message : 'Unexpected error');
     } finally {
@@ -673,103 +732,288 @@ function EmailPanel() {
   return (
     <div className="space-y-5">
       {data.ready ? (
-        <Notice tone="positive" icon={<CheckCircle2 />} title="Gmail connected">
-          Messages send from <span className="font-medium">{data.address}</span>, so replies come straight back to you.
+        <Notice
+          tone="positive"
+          icon={<CheckCircle2 />}
+          title={data.method === 'apps-script' ? 'Gmail script connected' : 'Gmail connected'}
+        >
+          Messages send from <span className="font-medium">{data.address}</span>
+          {data.method === 'apps-script' ? ' through the script you deployed' : ''}, so replies come straight back to
+          you.
+        </Notice>
+      ) : data.method === 'apps-script' && data.bridge.present ? (
+        <Notice tone="warning" icon={<Mail />} title="Script saved, not tested yet">
+          Run the test below so Flow learns which account the script runs as.
         </Notice>
       ) : (
         <Notice tone="warning" icon={<Mail />} title="No sending account yet">
-          Add your Gmail address and an app password, then send drafts straight from the run results.
+          Connect your Gmail account below, then send drafts straight from the run results.
         </Notice>
       )}
 
-      {!data.addressEditable && (
+      {!data.addressEditable && method === 'app-password' && (
         <Notice tone="neutral" icon={<Lock />}>
           The sending address comes from <code className="font-[family-name:var(--font-mono)]">GMAIL_USER</code> in your
           environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
         </Notice>
       )}
 
-      {!data.appPassword.editable && (
+      {!data.appPassword.editable && method === 'app-password' && (
         <Notice tone="neutral" icon={<Lock />}>
-          The app password comes from <code className="font-[family-name:var(--font-mono)]">GMAIL_APP_PASSWORD</code> in your
-          environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
+          The app password comes from <code className="font-[family-name:var(--font-mono)]">GMAIL_APP_PASSWORD</code> in
+          your environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change
+          it.
         </Notice>
       )}
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field
-          label="Gmail address"
-          required
-          hint="The account that sends the message. It must match the app password."
-        >
-          {({ id }) => (
-            <Input
-              id={id}
-              type="email"
-              value={address}
-              onChange={(event) => setAddress(event.target.value)}
-              placeholder="you@gmail.com"
-              disabled={!data.addressEditable}
-              spellCheck={false}
-              autoComplete="email"
-            />
-          )}
-        </Field>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {EMAIL_METHODS.map((option) => {
+          const selected = method === option.value;
+          const connected = data.method === option.value && data.ready;
 
-        <Field label="Display name" hint="Shown in the recipient's inbox. Defaults to the applicant name.">
-          {({ id }) => (
-            <Input
-              id={id}
-              value={fromName}
-              onChange={(event) => setFromName(event.target.value)}
-              placeholder="Ahmed Foda"
-            />
-          )}
-        </Field>
+          return (
+            <button
+              key={option.value}
+              type="button"
+              onClick={() => setMethod(option.value)}
+              aria-pressed={selected}
+              className={cn(
+                'rounded-[var(--radius-control)] border p-4 text-left transition-colors',
+                selected
+                  ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
+                  : 'border-[var(--color-border)] hover:bg-[var(--color-surface-sunken)]',
+              )}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p
+                    className={cn(
+                      'text-[0.9375rem] font-medium',
+                      selected ? 'text-[var(--color-accent)]' : 'text-[var(--color-text)]',
+                    )}
+                  >
+                    {option.label}
+                  </p>
+                  <p className="mt-1 text-[0.75rem] leading-relaxed text-[var(--color-text-muted)]">{option.hint}</p>
+                </div>
+                <span
+                  className={cn(
+                    'mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border',
+                    selected
+                      ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-white'
+                      : 'border-[var(--color-border-strong)] text-transparent',
+                  )}
+                  aria-hidden
+                >
+                  <CheckCircle2 className="size-3.5" />
+                </span>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Badge tone={connected ? 'positive' : 'neutral'}>{connected ? 'Connected' : 'Not connected'}</Badge>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
-      <Field
-        label="Gmail app password"
-        hint="16 letters or digits. This is not your normal Google password."
-      >
-        {({ id }) => (
-          <Input
-            id={id}
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            placeholder={
-              data.appPassword.present
-                ? 'Enter a new app password to replace the current one'
-                : 'Paste the 16-character app password'
-            }
-            disabled={!data.appPassword.editable}
-            autoComplete="new-password"
-            spellCheck={false}
-          />
-        )}
-      </Field>
+      {method === 'app-password' ? (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label="Gmail address"
+              required
+              hint="The account that sends the message. It must match the app password."
+            >
+              {({ id }) => (
+                <Input
+                  id={id}
+                  type="email"
+                  value={address}
+                  onChange={(event) => setAddress(event.target.value)}
+                  placeholder="you@gmail.com"
+                  disabled={!data.addressEditable}
+                  spellCheck={false}
+                  autoComplete="email"
+                />
+              )}
+            </Field>
+
+            <Field label="Display name" hint="Shown in the recipient's inbox. Defaults to the applicant name.">
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={fromName}
+                  onChange={(event) => setFromName(event.target.value)}
+                  placeholder="Ahmed Foda"
+                />
+              )}
+            </Field>
+          </div>
+
+          <Field label="Gmail app password" hint="16 letters or digits. This is not your normal Google password.">
+            {({ id }) => (
+              <Input
+                id={id}
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder={
+                  data.appPassword.present
+                    ? 'Enter a new app password to replace the current one'
+                    : 'Paste the 16-character app password'
+                }
+                disabled={!data.appPassword.editable}
+                autoComplete="new-password"
+                spellCheck={false}
+              />
+            )}
+          </Field>
+        </>
+      ) : (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label="Web app URL"
+              required
+              hint={
+                data.bridge.present
+                  ? `Saved: ${data.bridge.urlHint}. Paste a new URL to replace it.`
+                  : 'From Deploy -> Manage deployments. It ends with /exec.'
+              }
+            >
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={bridgeUrl}
+                  onChange={(event) => setBridgeUrl(event.target.value)}
+                  placeholder="https://script.google.com/macros/s/…/exec"
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              )}
+            </Field>
+
+            <Field
+              label="Shared secret"
+              required
+              hint={
+                data.bridge.secretPresent && !secret
+                  ? 'A secret is saved; it is not shown again. Select New to generate a matching script.'
+                  : '48 random characters. The script checks it before sending.'
+              }
+              aside={
+                <Button type="button" size="sm" variant="ghost" onClick={() => setSecret(generateBridgeSecret())}>
+                  <RefreshCw />
+                  New
+                </Button>
+              }
+            >
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={secret}
+                  onChange={(event) => setSecret(event.target.value)}
+                  placeholder={data.bridge.secretPresent ? 'Saved — leave blank to keep it' : 'Generated automatically'}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="font-[family-name:var(--font-mono)] text-[0.75rem]"
+                />
+              )}
+            </Field>
+          </div>
+
+          <Field label="Display name" hint="Shown in the recipient's inbox. Defaults to the applicant name.">
+            {({ id }) => (
+              <Input
+                id={id}
+                value={fromName}
+                onChange={(event) => setFromName(event.target.value)}
+                placeholder="Ahmed Foda"
+              />
+            )}
+          </Field>
+
+          <details
+            className="rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4"
+            open={!data.bridge.present}
+          >
+            <summary className="cursor-pointer text-[0.8125rem] font-medium text-[var(--color-text)]">
+              The script to paste into script.google.com
+            </summary>
+            <ol className="mt-3 list-decimal space-y-1.5 pl-4 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+              <li>
+                Open{' '}
+                <a
+                  href="https://script.google.com"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="text-[var(--color-accent)] underline-offset-2 hover:underline"
+                >
+                  script.google.com
+                </a>
+                , create a project, and replace the default file with this code.
+              </li>
+              <li>
+                Deploy &rarr; New deployment &rarr; Web app. Execute as <strong>Me</strong>, access{' '}
+                <strong>Anyone</strong>.
+              </li>
+              <li>Copy the /exec URL from the deployment and paste it above, with the same secret.</li>
+              <li>
+                Click <strong>Connect</strong>, then <strong>Test the connection</strong>.
+              </li>
+            </ol>
+
+            {script ? (
+              <div className="mt-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[0.75rem] text-[var(--color-text-faint)]">
+                    This copy already contains the secret above.
+                  </span>
+                  <CopyButton value={script} label="Copy script" />
+                </div>
+                <pre className="max-h-72 overflow-auto rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3 font-[family-name:var(--font-mono)] text-[0.6875rem] leading-relaxed text-[var(--color-text)]">
+                  {script}
+                </pre>
+              </div>
+            ) : (
+              <p className="mt-3 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+                A secret is already saved, so the script cannot be shown with it again. Select <strong>New</strong> next
+                to the secret to generate one and copy a matching script.
+              </p>
+            )}
+
+            <p className="mt-3 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+              The URL works like a password. Flow keeps it in{' '}
+              <code className="font-[family-name:var(--font-mono)]">data/secrets.json</code>, which is gitignored, and
+              never returns it to the browser.
+            </p>
+          </details>
+        </>
+      )}
 
       <div className="flex flex-wrap gap-2">
         <Button variant="primary" onClick={save} loading={saving}>
           <Save />
-          {data.ready ? 'Save changes' : 'Connect Gmail'}
+          {data.method === method && (data.ready || data.bridge.present) ? 'Save changes' : 'Connect'}
         </Button>
-        <Button variant="secondary" onClick={test} loading={testing} disabled={!data.ready}>
+        <Button variant="secondary" onClick={test} loading={testing} disabled={!canTest}>
           Test the connection
         </Button>
-        {data.appPassword.present && data.appPassword.editable && (
+        {(data.appPassword.present || data.bridge.present) && (
           <Button variant="dangerGhost" onClick={remove} loading={removing}>
             <Trash2 />
             Remove
           </Button>
         )}
-        <Button asChild variant="ghost">
-          <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer noopener">
-            Create an app password
-            <ExternalLink />
-          </a>
-        </Button>
+        {method === 'app-password' && (
+          <Button asChild variant="ghost">
+            <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer noopener">
+              Create an app password
+              <ExternalLink />
+            </a>
+          </Button>
+        )}
       </div>
 
       {testResult && (
@@ -778,18 +1022,41 @@ function EmailPanel() {
         </Notice>
       )}
 
-      <div className="rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4">
-        <h3 className="text-[0.8125rem] font-medium text-[var(--color-text)]">How to get an app password</h3>
-        <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
-          <li>Turn on 2-Step Verification for the Google account you want to send from.</li>
-          <li>Open the app passwords page, name the password &ldquo;Flow&rdquo;, and create it.</li>
-          <li>Paste the 16 characters here. Google shows them in four groups; the spaces are optional.</li>
-        </ol>
-        <p className="mt-3 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
-          The app password is stored on this machine in <code className="font-[family-name:var(--font-mono)]">data/secrets.json</code>,
-          which is gitignored. It is never returned to the browser, and removing the connection deletes it.
-        </p>
-      </div>
+      {method === 'app-password' ? (
+        <div className="rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4">
+          <h3 className="text-[0.8125rem] font-medium text-[var(--color-text)]">How to get an app password</h3>
+          <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+            <li>Turn on 2-Step Verification for the Google account you want to send from.</li>
+            <li>Open the app passwords page, name the password &ldquo;Flow&rdquo;, and create it.</li>
+            <li>Paste the 16 characters here. Google shows them in four groups; the spaces are optional.</li>
+          </ol>
+          <p className="mt-3 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+            Google only issues app passwords to personal accounts. If this is a university or work account and the page
+            says the setting is unavailable, switch to the script bridge above.
+          </p>
+          <p className="mt-2 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+            The app password is stored on this machine in{' '}
+            <code className="font-[family-name:var(--font-mono)]">data/secrets.json</code>, which is gitignored. It is
+            never returned to the browser, and removing the connection deletes it.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4">
+          <h3 className="text-[0.8125rem] font-medium text-[var(--color-text)]">
+            Why a script instead of an app password
+          </h3>
+          <p className="mt-2 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+            Google only issues app passwords to personal accounts, and since May 2025 a Workspace account no longer
+            accepts its normal password over SMTP. The script runs under your own Gmail authority, so the message still
+            comes from your university address and appears in your Sent folder.
+          </p>
+          <p className="mt-2 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+            Sending uses your Google account quota. If your admin blocks web apps that are open to everyone, the
+            deployment will ask for a sign-in and the test will say so; ask IT to allow it, or to issue SMTP relay
+            credentials.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

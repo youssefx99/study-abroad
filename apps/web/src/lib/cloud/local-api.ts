@@ -923,10 +923,12 @@ function handleSettings(method: string, rest: string[], body: Json, query: URLSe
         data: {
           supported: false,
           provider: 'gmail',
+          method: stored.emailMethod,
           address: stored.emailAddress,
           fromName: stored.emailFromName,
           addressEditable: true,
           appPassword: { present: false, source: 'none', hint: '', editable: false },
+          bridge: { present: false, urlHint: '', secretPresent: false, editable: false },
           ready: false,
         },
       };

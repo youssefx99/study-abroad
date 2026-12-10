@@ -126,7 +126,8 @@ export function SendEmailDialog({
                 </Button>
               }
             >
-              Add your Gmail address and a 16-character app password in Settings before sending.
+              Add your Gmail address and a 16-character app password, or connect the Apps Script bridge, in Settings before
+              sending.
             </Notice>
           )}
 

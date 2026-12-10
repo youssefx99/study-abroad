@@ -17,6 +17,8 @@ export const usageSchema = z.object({
  */
 export const deliverySchema = z.object({
   provider: z.literal('gmail').default('gmail'),
+  /** Which connection carried the message, so the run records how it left. */
+  method: z.enum(['app-password', 'apps-script']).default('app-password'),
   from: trimmed.default(''),
   to: trimmed,
   subject: trimmed.default(''),

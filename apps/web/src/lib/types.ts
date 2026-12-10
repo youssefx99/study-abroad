@@ -287,9 +287,13 @@ export interface Usage {
   model: string;
 }
 
+/** How mail leaves the app. */
+export type EmailMethod = 'app-password' | 'apps-script';
+
 /** A message sent through the connected mailbox, recorded on the step. */
 export interface StepDelivery {
   provider: 'gmail';
+  method: EmailMethod;
   from: string;
   to: string;
   subject: string;
@@ -425,6 +429,8 @@ export interface Settings {
   /** The connected sending mailbox. Empty when none has been added. */
   emailAddress: string;
   emailFromName: string;
+  /** How mail is sent: an app password, or the Apps Script bridge. */
+  emailMethod: EmailMethod;
   /** The key belonging to the active provider. */
   apiKey: ApiKeyState;
   /** Every provider's key state, so the switcher can show both. */
@@ -445,13 +451,24 @@ export interface EmailAppPasswordState {
   editable: boolean;
 }
 
+/** The Apps Script deployment, reduced to what the browser may know. */
+export interface EmailBridgeState {
+  present: boolean;
+  /** Tail of the deployment URL; never the whole URL. */
+  urlHint: string;
+  secretPresent: boolean;
+  editable: boolean;
+}
+
 export interface EmailSettings {
   supported: boolean;
   provider: 'gmail';
+  method: EmailMethod;
   address: string;
   fromName: string;
   addressEditable: boolean;
   appPassword: EmailAppPasswordState;
+  bridge: EmailBridgeState;
   ready: boolean;
 }
 

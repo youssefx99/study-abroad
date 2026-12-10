@@ -32,19 +32,36 @@ export const settingsSchema = z.object({
 
   /**
    * Where direct mail is sent from. Only the address and display name live in
-   * settings; the app password is a secret and never leaves `secrets.json`.
+   * settings; credentials never leave `secrets.json`.
    */
   emailAddress: trimmed.max(320).default(''),
   emailFromName: trimmed.max(120).default(''),
+
+  /**
+   * How a message leaves the app.
+   *
+   * `app-password` talks to smtp.gmail.com with a 16-character app password,
+   * which Google only issues to accounts it does not manage. `apps-script`
+   * posts to a small script the applicant deploys inside their own Google
+   * account, which works for a university or work account whose admin has
+   * blocked app passwords.
+   */
+  emailMethod: z.enum(['app-password', 'apps-script']).default('app-password'),
 });
 
 export const settingsPatchSchema = settingsSchema.omit({ updatedAt: true }).partial();
 
-/** The connection panel writes the address and display name; the password is optional. */
+/**
+ * The connection panel writes one method at a time; fields belonging to the
+ * other method are simply ignored rather than required.
+ */
 export const emailSettingsInputSchema = z.object({
-  emailAddress: z.string().trim().email('Enter a valid email address').max(320),
+  method: z.enum(['app-password', 'apps-script']).default('app-password'),
+  emailAddress: z.string().trim().email('Enter a valid email address').max(320).optional(),
   emailFromName: z.string().trim().max(120).default(''),
   appPassword: z.string().trim().max(200).optional(),
+  appsScriptUrl: z.string().trim().max(600).optional(),
+  appsScriptSecret: z.string().trim().max(200).optional(),
 });
 
 /** A message reviewed in the send dialog, with any edits the applicant made. */

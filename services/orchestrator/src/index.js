@@ -31,6 +31,7 @@ import {
 import { assertGeminiDataPolicy } from '@flow/llm';
 import { resolveEngineSelection, invalidateApiKeyCache } from '@flow/llm/secrets';
 import { sendGmail, verifyGmail } from './email.js';
+import { isBridgeUrl, sendViaBridge, verifyBridge } from './mail-bridge.js';
 import { executeRun } from './runner.js';
 
 /**
@@ -156,9 +157,15 @@ async function describeKeys() {
 // Email sending
 // --------------------------------------------------------------------------
 
+/** Shows the tail of a deployment URL instead of the whole capability. */
+function maskBridgeUrl(url) {
+  const match = /^https:\/\/script\.google\.com\/macros\/s\/([\w-]+)\/exec$/.exec(String(url ?? ''));
+  return match ? `…${match[1].slice(-8)}/exec` : 'set';
+}
+
 /**
- * The connected mailbox. Only the address is returned; the app password is a
- * secret, so the browser learns whether one exists and where it came from.
+ * The connected mailbox. Only the address is returned; the credentials are
+ * secrets, so the browser learns whether they exist and where they came from.
  * @param {Awaited<ReturnType<typeof settingsStore.read>>} settings
  */
 async function describeEmail(settings) {
@@ -166,6 +173,12 @@ async function describeEmail(settings) {
   const envAddress = (process.env.GMAIL_USER ?? '').trim();
   const envPassword = normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '');
   const storedPassword = normaliseAppPassword(stored.gmailAppPassword ?? '');
+  const bridgeUrl = String(stored.appsScriptUrl ?? '').trim();
+  const bridgeSecret = String(stored.appsScriptSecret ?? '').trim();
+
+  // A password supplied by the environment means the deployment sends over
+  // SMTP; the bridge is a per-user choice and cannot override that.
+  const method = envPassword ? 'app-password' : settings.emailMethod;
 
   const address = envAddress || settings.emailAddress;
   const password = envPassword || storedPassword;
@@ -173,16 +186,28 @@ async function describeEmail(settings) {
   return {
     supported: true,
     provider: 'gmail',
+    method,
     address,
     fromName: settings.emailFromName,
-    addressEditable: !envAddress,
+    addressEditable: !envAddress && method !== 'apps-script',
     appPassword: {
       present: Boolean(password),
       source: envPassword ? 'environment' : storedPassword ? 'settings' : 'none',
       hint: password ? '•••• •••• •••• ••••' : '',
       editable: !envPassword,
     },
-    ready: Boolean(address && password),
+    bridge: {
+      present: Boolean(bridgeUrl),
+      urlHint: bridgeUrl ? maskBridgeUrl(bridgeUrl) : '',
+      secretPresent: Boolean(bridgeSecret),
+      editable: true,
+    },
+    // The bridge learns the address from the script during a test, so a saved
+    // but untested bridge is not ready yet.
+    ready:
+      method === 'apps-script'
+        ? Boolean(bridgeUrl && bridgeSecret && address)
+        : Boolean(address && password),
   };
 }
 
@@ -376,58 +401,111 @@ app.get(
 
 /**
  * Saves the connected mailbox. The address and display name are ordinary
- * settings; the app password goes to `secrets.json` and is never returned.
+ * settings; credentials go to `secrets.json` and are never returned.
+ *
+ * Switching methods keeps the other method's credential, so going back and
+ * forth does not force a new app password or a new script deployment.
  */
 app.put(
   '/settings/email',
   route(async (req, res) => {
     const input = emailSettingsInputSchema.parse(req.body ?? {});
+    const method = input.method;
     const envAddress = (process.env.GMAIL_USER ?? '').trim();
     const envPassword = normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '');
 
-    if (envAddress && input.emailAddress !== envAddress) {
+    if (envPassword && method === 'apps-script') {
       throw new AppError(
-        'The sending address comes from GMAIL_USER in your environment, so it cannot be changed here. Edit your .env file instead.',
+        'GMAIL_APP_PASSWORD is set in your environment, so Flow sends through Gmail SMTP. Remove it from .env to use the script bridge.',
         409,
       );
     }
 
-    const password = normaliseAppPassword(input.appPassword ?? '');
-    if (password) {
-      if (envPassword) {
+    const current = await settingsStore.read();
+    const stored = await readStoredSecrets();
+    const secrets = { ...stored };
+    /** @type {Record<string, unknown>} */
+    const patch = {
+      emailMethod: method,
+      emailFromName: input.emailFromName ?? '',
+      updatedAt: now(),
+    };
+
+    if (method === 'app-password') {
+      const address = String(input.emailAddress ?? '').trim();
+      if (!address) {
+        throw new AppError('Add the Gmail address that should send the message.', 422);
+      }
+      if (envAddress && address !== envAddress) {
         throw new AppError(
-          'The Gmail app password comes from GMAIL_APP_PASSWORD in your environment, so it cannot be changed here. Edit your .env file instead.',
+          'The sending address comes from GMAIL_USER in your environment, so it cannot be changed here. Edit your .env file instead.',
           409,
         );
       }
-      if (!isGmailAppPassword(password)) {
+
+      const password = normaliseAppPassword(input.appPassword ?? '');
+      if (password) {
+        if (envPassword) {
+          throw new AppError(
+            'The Gmail app password comes from GMAIL_APP_PASSWORD in your environment, so it cannot be changed here. Edit your .env file instead.',
+            409,
+          );
+        }
+        if (!isGmailAppPassword(password)) {
+          throw new AppError(
+            'Gmail app passwords are exactly 16 letters or digits. Google shows them in four groups; the spaces are optional. Create one at myaccount.google.com/apppasswords.',
+            422,
+          );
+        }
+        secrets.gmailAppPassword = password;
+      } else if (!stored.gmailAppPassword && !envPassword) {
+        throw new AppError('Add the 16-character app password for this address.', 422);
+      }
+
+      patch.emailAddress = envAddress || address;
+    } else {
+      const url = String(input.appsScriptUrl ?? '').trim();
+      const secret = String(input.appsScriptSecret ?? '').trim();
+
+      if (!url && !stored.appsScriptUrl) {
+        throw new AppError('Paste the web app URL from your Apps Script deployment. It ends with /exec.', 422);
+      }
+      if (url && !isBridgeUrl(url)) {
         throw new AppError(
-          'Gmail app passwords are exactly 16 letters or digits. Google shows them in four groups; the spaces are optional. Create one at myaccount.google.com/apppasswords.',
+          'That does not look like an Apps Script deployment URL. Copy it from Deploy -> Manage deployments; it starts with https://script.google.com/macros/s/ and ends with /exec.',
           422,
         );
       }
+      if (secret && secret.length < 16) {
+        throw new AppError('Use a shared secret of at least 16 characters so the URL alone cannot send mail.', 422);
+      }
+      if (!secret && !stored.appsScriptSecret) {
+        throw new AppError('Add the shared secret you put at the top of the script.', 422);
+      }
+
+      if (url) secrets.appsScriptUrl = url;
+      if (secret) secrets.appsScriptSecret = secret;
+
+      // A saved address only means something once the script has confirmed it.
+      // A new URL or a switch to this method invalidates the old one.
+      const urlChanged = Boolean(url) && url !== String(stored.appsScriptUrl ?? '').trim();
+      const methodChanged = current.emailMethod !== method;
+      patch.emailAddress =
+        envAddress || (urlChanged || methodChanged ? '' : current.emailAddress);
     }
 
-    const updated = await settingsStore.update((current) =>
-      settingsSchema.parse({
-        ...current,
-        emailAddress: envAddress || input.emailAddress,
-        emailFromName: input.emailFromName ?? current.emailFromName,
-        updatedAt: now(),
-      }),
+    const updated = await settingsStore.update((existing) =>
+      settingsSchema.parse({ ...existing, ...patch }),
     );
 
-    if (password) {
-      const existing = await readStoredSecrets();
-      await mkdir(DATA_DIR, { recursive: true });
-      await writeFile(
-        SECRETS_FILE,
-        JSON.stringify({ ...existing, gmailAppPassword: password, updatedAt: now() }, null, 2),
-        { encoding: 'utf-8', mode: 0o600 },
-      );
-      logger.info('Gmail app password updated');
-    }
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFile(
+      SECRETS_FILE,
+      JSON.stringify({ ...secrets, updatedAt: now() }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
 
+    logger.info(`email connection saved (${method})`);
     res.json(ok(await describeEmail(updated)));
   }),
 );
@@ -446,7 +524,17 @@ app.delete(
     await mkdir(DATA_DIR, { recursive: true });
     await writeFile(
       SECRETS_FILE,
-      JSON.stringify({ ...existing, gmailAppPassword: '', updatedAt: now() }, null, 2),
+      JSON.stringify(
+        {
+          ...existing,
+          gmailAppPassword: '',
+          appsScriptUrl: '',
+          appsScriptSecret: '',
+          updatedAt: now(),
+        },
+        null,
+        2,
+      ),
       { encoding: 'utf-8', mode: 0o600 },
     );
 
@@ -454,18 +542,47 @@ app.delete(
       settingsSchema.parse({ ...current, emailAddress: '', emailFromName: '', updatedAt: now() }),
     );
 
-    logger.info('Gmail connection removed');
+    logger.info('email connection removed');
     res.json(ok(await describeEmail(updated)));
   }),
 );
 
-/** Signs in to Gmail without sending, so a wrong password is caught here. */
+/** Signs in, or asks the script which account it runs as, without sending. */
 app.post(
   '/settings/email/test',
   route(async (_req, res) => {
     await settingsMigration;
     const settings = await settingsStore.read();
     const email = await describeEmail(settings);
+
+    if (email.method === 'apps-script') {
+      const stored = await readStoredSecrets();
+      try {
+        const result = await verifyBridge({
+          url: String(stored.appsScriptUrl ?? ''),
+          secret: String(stored.appsScriptSecret ?? ''),
+        });
+
+        // The test is where the bridge reveals its address, so save it. Send
+        // stays disabled until this has succeeded once.
+        const updated = await settingsStore.update((current) =>
+          settingsSchema.parse({ ...current, emailAddress: result.email, updatedAt: now() }),
+        );
+        const quota =
+          result.quota > 0 ? ` Google allows ${result.quota} more recipients from this account today.` : '';
+
+        res.json(
+          ok({
+            ok: true,
+            message: `The script answered as ${result.email}.${quota}`,
+            ...(await describeEmail(updated)),
+          }),
+        );
+      } catch (error) {
+        res.json(ok({ ok: false, message: getErrorMessage(error), ...email }));
+      }
+      return;
+    }
 
     if (!email.ready) {
       res.json(
@@ -813,19 +930,37 @@ app.post(
     const settings = await settingsStore.read();
     const email = await describeEmail(settings);
     if (!email.ready) {
-      throw new AppError('Connect your Gmail account under Settings -> Email sending before sending.', 409);
+      throw new AppError(
+        email.method === 'apps-script'
+          ? 'Test the Google script under Settings -> Email sending before sending.'
+          : 'Connect your Gmail account under Settings -> Email sending before sending.',
+        409,
+      );
     }
 
+    const fromName = settings.emailFromName || run.profileName;
     let result;
     try {
-      result = await sendGmail({
-        user: email.address,
-        appPassword: await currentAppPassword(),
-        fromName: settings.emailFromName || run.profileName,
-        to: input.to,
-        subject: input.subject,
-        body: input.body,
-      });
+      if (email.method === 'apps-script') {
+        const stored = await readStoredSecrets();
+        result = await sendViaBridge({
+          url: String(stored.appsScriptUrl ?? ''),
+          secret: String(stored.appsScriptSecret ?? ''),
+          fromName,
+          to: input.to,
+          subject: input.subject,
+          body: input.body,
+        });
+      } else {
+        result = await sendGmail({
+          user: email.address,
+          appPassword: await currentAppPassword(),
+          fromName,
+          to: input.to,
+          subject: input.subject,
+          body: input.body,
+        });
+      }
     } catch (error) {
       const message = getErrorMessage(error);
       await emit(run.id, {
@@ -840,6 +975,7 @@ app.post(
 
     const delivery = {
       provider: 'gmail',
+      method: email.method,
       from: email.address,
       to: input.to,
       subject: input.subject,
