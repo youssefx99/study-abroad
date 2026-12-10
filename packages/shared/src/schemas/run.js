@@ -23,6 +23,15 @@ export const deliverySchema = z.object({
   to: trimmed,
   subject: trimmed.default(''),
   messageId: trimmed.default(''),
+  /** Files that travelled with the message, name and size only. */
+  attachments: z
+    .array(
+      z.object({
+        name: trimmed.default(''),
+        size: z.number().int().min(0).default(0),
+      }),
+    )
+    .default([]),
   at: trimmed,
 });
 

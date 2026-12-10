@@ -157,6 +157,58 @@ async function describeKeys() {
 // Email sending
 // --------------------------------------------------------------------------
 
+/**
+ * Files a message may carry. A CV is the one attachment this app sends, so the
+ * list stays short; anything else is refused before it reaches a mailbox.
+ */
+const ATTACHMENT_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Validates a base64 attachment once, so both delivery paths and the run
+ * record agree on its name and size.
+ * @param {unknown} input
+ */
+function normaliseAttachment(input) {
+  if (!input) return null;
+
+  const attachment = /** @type {Record<string, unknown>} */ (input);
+  const mimeType = String(attachment.mimeType ?? '').trim().toLowerCase() || 'application/pdf';
+
+  if (!ATTACHMENT_TYPES.has(mimeType)) {
+    throw new AppError('Attach a PDF or Word (.docx) file. Other formats cannot be sent this way.', 422);
+  }
+
+  const dataBase64 = String(attachment.dataBase64 ?? '').replace(/\s+/g, '');
+  if (!dataBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) {
+    throw new AppError('The attachment could not be read. Choose the file again.', 422);
+  }
+
+  const content = Buffer.from(dataBase64, 'base64');
+  if (!content.length) throw new AppError('The attachment is empty.', 422);
+
+  if (content.length > MAX_ATTACHMENT_BYTES) {
+    throw new AppError('That file is larger than 5 MB. Compress the CV or attach a smaller copy.', 422);
+  }
+
+  if (mimeType === 'application/pdf' && content.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new AppError('That file does not look like a PDF. Choose the file again.', 422);
+  }
+
+  const fileName =
+    String(attachment.fileName ?? '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160) || 'attachment.pdf';
+
+  return { fileName, mimeType, size: content.length, dataBase64, content };
+}
+
 /** Shows the tail of a deployment URL instead of the whole capability. */
 function maskBridgeUrl(url) {
   const match = /^https:\/\/script\.google\.com\/macros\/s\/([\w-]+)\/exec$/.exec(String(url ?? ''));
@@ -570,11 +622,14 @@ app.post(
         );
         const quota =
           result.quota > 0 ? ` Google allows ${result.quota} more recipients from this account today.` : '';
+        const attachmentNote = result.attachments
+          ? ''
+          : ' This script is an older version and cannot attach files: click New next to the shared secret, copy the updated script, and redeploy it.';
 
         res.json(
           ok({
             ok: true,
-            message: `The script answered as ${result.email}.${quota}`,
+            message: `The script answered as ${result.email}.${quota}${attachmentNote}`,
             ...(await describeEmail(updated)),
           }),
         );
@@ -938,6 +993,7 @@ app.post(
       );
     }
 
+    const attachment = normaliseAttachment(input.attachment);
     const fromName = settings.emailFromName || run.profileName;
     let result;
     try {
@@ -950,6 +1006,13 @@ app.post(
           to: input.to,
           subject: input.subject,
           body: input.body,
+          attachment: attachment
+            ? {
+                fileName: attachment.fileName,
+                mimeType: attachment.mimeType,
+                dataBase64: attachment.dataBase64,
+              }
+            : undefined,
         });
       } else {
         result = await sendGmail({
@@ -959,6 +1022,15 @@ app.post(
           to: input.to,
           subject: input.subject,
           body: input.body,
+          attachments: attachment
+            ? [
+                {
+                  filename: attachment.fileName,
+                  content: attachment.content,
+                  contentType: attachment.mimeType,
+                },
+              ]
+            : [],
         });
       }
     } catch (error) {
@@ -980,6 +1052,7 @@ app.post(
       to: input.to,
       subject: input.subject,
       messageId: result.messageId,
+      attachments: attachment ? [{ name: attachment.fileName, size: attachment.size }] : [],
       at: now(),
     };
 

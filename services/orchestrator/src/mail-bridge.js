@@ -106,7 +106,7 @@ async function callBridge(url, payload) {
  * a wrong URL, secret, or deployment setting should be found here rather than
  * on the first target of a run.
  * @param {{ url: string, secret: string }} connection
- * @returns {Promise<{ email: string, quota: number }>}
+ * @returns {Promise<{ email: string, quota: number, attachments: boolean }>}
  */
 export async function verifyBridge({ url, secret }) {
   const reply = await callBridge(url, { action: 'ping', secret });
@@ -118,7 +118,13 @@ export async function verifyBridge({ url, secret }) {
     );
   }
 
-  return { email, quota: Number(reply.quota ?? 0) };
+  return {
+    email,
+    quota: Number(reply.quota ?? 0),
+    // The first release of the script had no attachment branch. The settings
+    // test warns about it here rather than letting the first real send fail.
+    attachments: reply.attachments === true || Number(reply.version ?? 0) >= 2,
+  };
 }
 
 /**
@@ -130,10 +136,11 @@ export async function verifyBridge({ url, secret }) {
  *   to: string,
  *   subject: string,
  *   body: string,
+ *   attachment?: { fileName: string, mimeType: string, dataBase64: string },
  * }} input
  * @returns {Promise<{ messageId: string, accepted: string[] }>}
  */
-export async function sendViaBridge({ url, secret, fromName, to, subject, body }) {
+export async function sendViaBridge({ url, secret, fromName, to, subject, body, attachment }) {
   // Gmail caps a subject at 250 characters, and a newline would start a new
   // header. Flattening both is the script's job too, but doing it here keeps
   // the failure out of the script's less detailed error path.
@@ -145,14 +152,39 @@ export async function sendViaBridge({ url, secret, fromName, to, subject, body }
     .replace(/[\r\n]+/g, ' ')
     .trim();
 
-  const reply = await callBridge(url, {
+  /** @type {Record<string, unknown>} */
+  const payload = {
     action: 'send',
     secret,
     to,
     subject: safeSubject || '(no subject)',
     body,
     name: safeName,
-  });
+  };
+
+  if (attachment) {
+    // A distinct action rather than an extra field: the first release of the
+    // script answers "Unknown action", so an outdated deployment fails loudly
+    // instead of quietly dropping the CV.
+    payload.action = 'send-with-attachment';
+    payload.attachment = {
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      data: attachment.dataBase64,
+    };
+  }
+
+  let reply;
+  try {
+    reply = await callBridge(url, payload);
+  } catch (error) {
+    if (attachment && /unknown action/i.test(error.message)) {
+      throw new Error(
+        'The deployed Google script is an older version that cannot attach files. In Settings -> Email sending click New next to the shared secret, copy the updated script, redeploy it, and click Connect.',
+      );
+    }
+    throw error;
+  }
 
   return { messageId: String(reply.id ?? ''), accepted: [to] };
 }

@@ -21,6 +21,7 @@ const TEMPLATE = `/**
  */
 
 var SHARED_SECRET = '${SECRET_PLACEHOLDER}';
+var BRIDGE_VERSION = 2;
 
 function doPost(e) {
   try {
@@ -33,22 +34,40 @@ function doPost(e) {
     if (body.action === 'ping') {
       return reply({
         ok: true,
+        version: BRIDGE_VERSION,
+        attachments: true,
         email: Session.getEffectiveUser().getEmail(),
         quota: MailApp.getRemainingDailyQuota(),
       });
     }
 
-    if (body.action === 'send') {
+    if (body.action === 'send' || body.action === 'send-with-attachment') {
       if (!body.to || !body.body) {
         return reply({ ok: false, error: 'Missing recipient or message.' });
       }
+
+      var options = { name: String(body.name || '') };
+
+      if (body.action === 'send-with-attachment') {
+        if (!body.attachment || !body.attachment.data) {
+          return reply({ ok: false, error: 'Missing attachment.' });
+        }
+        options.attachments = [
+          Utilities.newBlob(
+            Utilities.base64Decode(String(body.attachment.data)),
+            String(body.attachment.mimeType || 'application/octet-stream'),
+            String(body.attachment.fileName || 'attachment')
+          ),
+        ];
+      }
+
       GmailApp.sendEmail(
         String(body.to),
         String(body.subject || '(no subject)').slice(0, 250),
         String(body.body),
-        { name: String(body.name || '') }
+        options
       );
-      return reply({ ok: true });
+      return reply({ ok: true, version: BRIDGE_VERSION });
     }
 
     return reply({ ok: false, error: 'Unknown action.' });

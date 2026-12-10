@@ -2,14 +2,28 @@
 
 import * as React from 'react';
 import useSWR from 'swr';
-import { AlertTriangle, Mail, Send } from 'lucide-react';
+import { AlertTriangle, Mail, Paperclip, Send, X } from 'lucide-react';
 import { api, fetcher, ApiError, CLOUD_MODE } from '@/lib/api';
 import type { EmailSettings, RunStep, StepDelivery } from '@/lib/types';
 import { countWords } from '@/lib/utils';
+import {
+  formatAttachmentSize,
+  readEmailAttachment,
+  type EmailAttachment,
+} from '@/lib/attachments';
 import { Button } from '@/components/ui/button';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { Dialog, DialogContent, DialogBody, DialogFooter, DialogClose, Notice } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
+
+/**
+ * The file chosen for a run, remembered between targets.
+ *
+ * Sending is one dialog per target; without this the applicant would pick the
+ * same CV forty times. Scoped to the run, so a different applicant's messages
+ * never inherit it.
+ */
+const rememberedAttachments = new Map<string, EmailAttachment>();
 
 /**
  * Review-and-send dialog.
@@ -42,8 +56,10 @@ export function SendEmailDialog({
   const [to, setTo] = React.useState('');
   const [subject, setSubject] = React.useState(defaultSubject);
   const [body, setBody] = React.useState(defaultBody);
+  const [attachment, setAttachment] = React.useState<EmailAttachment | null>(null);
   const [sending, setSending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const fileRef = React.useRef<HTMLInputElement>(null);
 
   // Both are fetched only while the dialog is open, so browsing a run does not
   // pay for a settings or target request per target.
@@ -58,6 +74,7 @@ export function SendEmailDialog({
     setSubject(defaultSubject);
     setBody(defaultBody);
     setTo(step.delivery?.to ?? '');
+    setAttachment(rememberedAttachments.get(runId) ?? null);
     setError(null);
     // Resetting on open, not on every keystroke or background refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -81,7 +98,20 @@ export function SendEmailDialog({
     try {
       const delivery = await api.post<StepDelivery>(
         `/api/runs/${runId}/items/${targetId}/steps/${step.key}/send`,
-        { to: to.trim(), subject, body },
+        {
+          to: to.trim(),
+          subject,
+          body,
+          ...(attachment
+            ? {
+                attachment: {
+                  fileName: attachment.fileName,
+                  mimeType: attachment.mimeType,
+                  dataBase64: attachment.dataBase64,
+                },
+              }
+            : {}),
+        },
       );
       toast.success('Email sent', `Sent to ${delivery.to} from ${delivery.from}.`);
       onSent(delivery);
@@ -91,6 +121,23 @@ export function SendEmailDialog({
     } finally {
       setSending(false);
     }
+  };
+
+  const pickAttachment = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const next = await readEmailAttachment(file);
+      rememberedAttachments.set(runId, next);
+      setAttachment(next);
+    } catch (err) {
+      toast.error('Could not attach the file', err instanceof Error ? err.message : 'That file could not be read.');
+    }
+  };
+
+  const removeAttachment = () => {
+    rememberedAttachments.delete(runId);
+    setAttachment(null);
+    if (fileRef.current) fileRef.current.value = '';
   };
 
   const blocked = CLOUD_MODE || !email?.ready;
@@ -134,7 +181,11 @@ export function SendEmailDialog({
           {step.delivery && (
             <Notice tone="neutral">
               Already sent to <span className="font-medium">{step.delivery.to}</span> on{' '}
-              {new Date(step.delivery.at).toLocaleString()}.
+              {new Date(step.delivery.at).toLocaleString()}
+              {step.delivery.attachments?.length
+                ? ` with ${step.delivery.attachments.map((file) => file.name).join(', ')}`
+                : ''}
+              .
             </Notice>
           )}
 
@@ -171,6 +222,58 @@ export function SendEmailDialog({
                 onChange={(event) => setBody(event.target.value)}
                 className="leading-relaxed"
               />
+            )}
+          </Field>
+
+          <Field
+            label="Attachment"
+            hint="Optional. A PDF or DOCX under 5 MB is sent with this message and is not stored on the server."
+          >
+            {() => (
+              <div>
+                {attachment ? (
+                  <div className="flex flex-wrap items-center gap-3 rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] px-3 py-2">
+                    <Paperclip className="size-4 shrink-0 text-[var(--color-text-faint)]" />
+                    <span className="min-w-0 flex-1 truncate text-[0.8125rem] text-[var(--color-text)]">
+                      {attachment.fileName}
+                    </span>
+                    <span className="numeric shrink-0 text-[0.75rem] text-[var(--color-text-faint)]">
+                      {formatAttachmentSize(attachment.size)}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="iconSm"
+                      onClick={removeAttachment}
+                      aria-label="Remove attachment"
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                ) : (
+                  <Button type="button" variant="secondary" size="sm" onClick={() => fileRef.current?.click()}>
+                    <Paperclip />
+                    Attach your CV
+                  </Button>
+                )}
+
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".pdf,.docx"
+                  className="hidden"
+                  onChange={(event) => {
+                    void pickAttachment(event.target.files?.[0]);
+                    event.target.value = '';
+                  }}
+                />
+
+                {attachment && (
+                  <p className="mt-1.5 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+                    The same file is offered for the next target in this run.
+                  </p>
+                )}
+              </div>
             )}
           </Field>
         </DialogBody>

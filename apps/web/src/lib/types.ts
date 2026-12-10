@@ -290,6 +290,12 @@ export interface Usage {
 /** How mail leaves the app. */
 export type EmailMethod = 'app-password' | 'apps-script';
 
+/** A file that travelled with a sent message. */
+export interface DeliveryAttachment {
+  name: string;
+  size: number;
+}
+
 /** A message sent through the connected mailbox, recorded on the step. */
 export interface StepDelivery {
   provider: 'gmail';
@@ -298,6 +304,7 @@ export interface StepDelivery {
   to: string;
   subject: string;
   messageId: string;
+  attachments: DeliveryAttachment[];
   at: string;
 }
 

@@ -64,11 +64,24 @@ export const emailSettingsInputSchema = z.object({
   appsScriptSecret: z.string().trim().max(200).optional(),
 });
 
+/**
+ * One file travelling with a message, base64-encoded.
+ *
+ * The ceiling is deliberately below the services' 8 MB JSON limit: 5 MB is
+ * far more than a CV needs and leaves room for the message itself.
+ */
+export const emailAttachmentSchema = z.object({
+  fileName: z.string().trim().min(1, 'Give the attachment a name').max(200),
+  mimeType: z.string().trim().max(120).default('application/pdf'),
+  dataBase64: z.string().min(1, 'The attachment is empty').max(7_000_000),
+});
+
 /** A message reviewed in the send dialog, with any edits the applicant made. */
 export const emailSendInputSchema = z.object({
   to: z.string().trim().email('Enter a valid recipient address').max(320),
   subject: z.string().trim().max(500).default(''),
   body: z.string().trim().min(1, 'The message is empty').max(100_000),
+  attachment: emailAttachmentSchema.optional(),
 });
 
 /**

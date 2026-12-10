@@ -90,10 +90,11 @@ export async function verifyGmail({ user, appPassword }) {
  *   to: string,
  *   subject: string,
  *   body: string,
+ *   attachments?: { filename: string, content: Buffer, contentType: string }[],
  * }} input
  * @returns {Promise<{ messageId: string, accepted: string[] }>}
  */
-export async function sendGmail({ user, appPassword, fromName, to, subject, body }) {
+export async function sendGmail({ user, appPassword, fromName, to, subject, body, attachments = [] }) {
   const transport = createTransport({ user, appPassword });
 
   // A display name or subject is applicant-controlled text. Removing carriage
@@ -113,6 +114,8 @@ export async function sendGmail({ user, appPassword, fromName, to, subject, body
       to,
       subject: safeSubject || '(no subject)',
       text: body,
+      // Nodemailer takes the bytes directly, so the base64 round trip ends here.
+      attachments: attachments.length ? attachments : undefined,
     });
 
     const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : [];
