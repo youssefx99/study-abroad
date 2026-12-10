@@ -4,14 +4,14 @@ import * as React from 'react';
 import { Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
-import { KeyRound, Save, Trash2, CheckCircle2, XCircle, Lock, Server, RefreshCw, Palette, Sun, Moon, Monitor, Download, Sparkles, ExternalLink } from 'lucide-react';
+import { KeyRound, Save, Trash2, CheckCircle2, XCircle, Lock, Server, RefreshCw, Palette, Sun, Moon, Monitor, Download, Sparkles, ExternalLink, Mail } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { LLM_PROVIDERS } from '@flow/shared';
 import { api, fetcher, ApiError, CLOUD_MODE } from '@/lib/api';
 import { ApiKeyCard } from '@/components/api-key-card';
 import { exportWorkspace, clearWorkspace, workspaceSize } from '@/lib/cloud/store';
 import { downloadFile } from '@/lib/utils';
-import type { Settings, Meta, HealthReport, LlmProvider, LlmProviderOption } from '@/lib/types';
+import type { Settings, Meta, HealthReport, LlmProvider, LlmProviderOption, EmailSettings } from '@/lib/types';
 import { cn, formatDuration } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Field, Input, Select, ComboInput } from '@/components/ui/field';
@@ -180,6 +180,7 @@ function SettingsContent() {
           <Tabs value={tab} onValueChange={setTab}>
             <TabsList className="px-2">
               <TabsTrigger value="keys">API key</TabsTrigger>
+              <TabsTrigger value="email">Email sending</TabsTrigger>
               <TabsTrigger value="defaults">Run defaults</TabsTrigger>
               <TabsTrigger value="appearance">Appearance</TabsTrigger>
               <TabsTrigger value="system">System</TabsTrigger>
@@ -217,6 +218,10 @@ function SettingsContent() {
                     <ApiKeyPanel settings={data ?? draft} provider={draft.provider} onChanged={() => mutate()} />
                   )}
                 </div>
+              </TabsContent>
+
+              <TabsContent value="email" className="max-w-2xl space-y-5">
+                <EmailPanel />
               </TabsContent>
 
               <TabsContent value="defaults" className="max-w-2xl space-y-5">
@@ -557,6 +562,233 @@ function ApiKeyPanel({
           <li>The stage services read it from disk rather than receiving it in a request, so it stays out of logs.</li>
           <li>Only a masked hint is ever returned by the API.</li>
         </ul>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The connected sending mailbox.
+ *
+ * A Gmail app password is the whole integration: no Google Cloud project and no
+ * token expiry. The password is write-only from the browser's point of view —
+ * the API returns a masked presence flag and never the value.
+ */
+function EmailPanel() {
+  const toast = useToast();
+  const { data, error, isLoading, mutate } = useSWR<EmailSettings>('/api/settings/email', fetcher);
+
+  const [address, setAddress] = React.useState('');
+  const [fromName, setFromName] = React.useState('');
+  const [password, setPassword] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+  const [testing, setTesting] = React.useState(false);
+  const [removing, setRemoving] = React.useState(false);
+  const [testResult, setTestResult] = React.useState<{ ok: boolean; message: string } | null>(null);
+
+  React.useEffect(() => {
+    if (!data) return;
+    setAddress(data.address);
+    setFromName(data.fromName);
+  }, [data?.address, data?.fromName]);
+
+  if (CLOUD_MODE) {
+    return (
+      <Notice tone="warning" icon={<Lock />} title="Direct sending needs the self-hosted app">
+        This hosted workspace keeps your data in the browser and cannot open a connection to Gmail. Run Flow locally with
+        <code className="mx-1 font-[family-name:var(--font-mono)]">npm run dev</code>
+        to send from your own account.
+      </Notice>
+    );
+  }
+
+  if (error) {
+    return (
+      <Notice tone="negative" icon={<XCircle />} title="Could not read the email connection">
+        {error instanceof ApiError ? error.message : 'Something went wrong while loading the connection.'}
+      </Notice>
+    );
+  }
+
+  if (isLoading || !data) {
+    return <LoadingBlock label="Checking the email connection" />;
+  }
+
+  const save = async () => {
+    if (!address.trim()) {
+      toast.error('Add your Gmail address', 'That is the account the message is sent from.');
+      return;
+    }
+    if (!data.appPassword.present && !password.trim()) {
+      toast.error('Add an app password', 'Gmail needs a 16-character app password to send on your behalf.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const saved = await api.put<EmailSettings>('/api/settings/email', {
+        emailAddress: address.trim(),
+        emailFromName: fromName.trim(),
+        ...(password.trim() ? { appPassword: password } : {}),
+      });
+      setPassword('');
+      setTestResult(null);
+      await mutate(saved, false);
+      toast.success('Gmail connection saved', 'Test it below to confirm Gmail accepts the password.');
+    } catch (err) {
+      toast.error('Could not save the connection', err instanceof ApiError ? err.message : 'Unexpected error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const test = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await api.post<{ ok: boolean; message: string }>('/api/settings/email/test');
+      setTestResult(result);
+    } catch (err) {
+      setTestResult({ ok: false, message: err instanceof ApiError ? err.message : 'Unexpected error' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const remove = async () => {
+    setRemoving(true);
+    try {
+      await api.delete('/api/settings/email');
+      setPassword('');
+      setTestResult(null);
+      await mutate();
+      toast.success('Gmail disconnected', 'Flow will not send until you connect an account again.');
+    } catch (err) {
+      toast.error('Could not disconnect', err instanceof ApiError ? err.message : 'Unexpected error');
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {data.ready ? (
+        <Notice tone="positive" icon={<CheckCircle2 />} title="Gmail connected">
+          Messages send from <span className="font-medium">{data.address}</span>, so replies come straight back to you.
+        </Notice>
+      ) : (
+        <Notice tone="warning" icon={<Mail />} title="No sending account yet">
+          Add your Gmail address and an app password, then send drafts straight from the run results.
+        </Notice>
+      )}
+
+      {!data.addressEditable && (
+        <Notice tone="neutral" icon={<Lock />}>
+          The sending address comes from <code className="font-[family-name:var(--font-mono)]">GMAIL_USER</code> in your
+          environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
+        </Notice>
+      )}
+
+      {!data.appPassword.editable && (
+        <Notice tone="neutral" icon={<Lock />}>
+          The app password comes from <code className="font-[family-name:var(--font-mono)]">GMAIL_APP_PASSWORD</code> in your
+          environment. Edit your <code className="font-[family-name:var(--font-mono)]">.env</code> file to change it.
+        </Notice>
+      )}
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field
+          label="Gmail address"
+          required
+          hint="The account that sends the message. It must match the app password."
+        >
+          {({ id }) => (
+            <Input
+              id={id}
+              type="email"
+              value={address}
+              onChange={(event) => setAddress(event.target.value)}
+              placeholder="you@gmail.com"
+              disabled={!data.addressEditable}
+              spellCheck={false}
+              autoComplete="email"
+            />
+          )}
+        </Field>
+
+        <Field label="Display name" hint="Shown in the recipient's inbox. Defaults to the applicant name.">
+          {({ id }) => (
+            <Input
+              id={id}
+              value={fromName}
+              onChange={(event) => setFromName(event.target.value)}
+              placeholder="Ahmed Foda"
+            />
+          )}
+        </Field>
+      </div>
+
+      <Field
+        label="Gmail app password"
+        hint="16 letters or digits. This is not your normal Google password."
+      >
+        {({ id }) => (
+          <Input
+            id={id}
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            placeholder={
+              data.appPassword.present
+                ? 'Enter a new app password to replace the current one'
+                : 'Paste the 16-character app password'
+            }
+            disabled={!data.appPassword.editable}
+            autoComplete="new-password"
+            spellCheck={false}
+          />
+        )}
+      </Field>
+
+      <div className="flex flex-wrap gap-2">
+        <Button variant="primary" onClick={save} loading={saving}>
+          <Save />
+          {data.ready ? 'Save changes' : 'Connect Gmail'}
+        </Button>
+        <Button variant="secondary" onClick={test} loading={testing} disabled={!data.ready}>
+          Test the connection
+        </Button>
+        {data.appPassword.present && data.appPassword.editable && (
+          <Button variant="dangerGhost" onClick={remove} loading={removing}>
+            <Trash2 />
+            Remove
+          </Button>
+        )}
+        <Button asChild variant="ghost">
+          <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer noopener">
+            Create an app password
+            <ExternalLink />
+          </a>
+        </Button>
+      </div>
+
+      {testResult && (
+        <Notice tone={testResult.ok ? 'positive' : 'negative'} icon={testResult.ok ? <CheckCircle2 /> : <XCircle />}>
+          {testResult.message}
+        </Notice>
+      )}
+
+      <div className="rounded-[var(--radius-control)] border border-[var(--color-border)] bg-[var(--color-surface-sunken)] p-4">
+        <h3 className="text-[0.8125rem] font-medium text-[var(--color-text)]">How to get an app password</h3>
+        <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-[0.8125rem] leading-relaxed text-[var(--color-text-muted)]">
+          <li>Turn on 2-Step Verification for the Google account you want to send from.</li>
+          <li>Open the app passwords page, name the password &ldquo;Flow&rdquo;, and create it.</li>
+          <li>Paste the 16 characters here. Google shows them in four groups; the spaces are optional.</li>
+        </ol>
+        <p className="mt-3 text-[0.75rem] leading-relaxed text-[var(--color-text-faint)]">
+          The app password is stored on this machine in <code className="font-[family-name:var(--font-mono)]">data/secrets.json</code>,
+          which is gitignored. It is never returned to the browser, and removing the connection deletes it.
+        </p>
       </div>
     </div>
   );

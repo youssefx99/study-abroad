@@ -287,6 +287,16 @@ export interface Usage {
   model: string;
 }
 
+/** A message sent through the connected mailbox, recorded on the step. */
+export interface StepDelivery {
+  provider: 'gmail';
+  from: string;
+  to: string;
+  subject: string;
+  messageId: string;
+  at: string;
+}
+
 export interface RunStep {
   key: string;
   title: string;
@@ -300,6 +310,7 @@ export interface RunStep {
   usage: Usage | null;
   output: unknown;
   missingVariables: string[];
+  delivery: StepDelivery | null;
   error: string | null;
 }
 
@@ -411,14 +422,37 @@ export interface Settings {
   defaultConcurrency: number;
   demoMode: boolean;
   customModels: string[];
+  /** The connected sending mailbox. Empty when none has been added. */
+  emailAddress: string;
+  emailFromName: string;
   /** The key belonging to the active provider. */
   apiKey: ApiKeyState;
   /** Every provider's key state, so the switcher can show both. */
   providers: Record<LlmProvider, ApiKeyState>;
+  /** Email connection state, present on the settings payload. */
+  email?: EmailSettings;
   /** The provider and model actually in force, after any dev-engine override. */
   engine?: { provider: string; model: string };
   demoModeActive: boolean;
   dataDir: string;
+}
+
+/** The app password as described to the browser, never the value itself. */
+export interface EmailAppPasswordState {
+  present: boolean;
+  source: 'environment' | 'settings' | 'none';
+  hint: string;
+  editable: boolean;
+}
+
+export interface EmailSettings {
+  supported: boolean;
+  provider: 'gmail';
+  address: string;
+  fromName: string;
+  addressEditable: boolean;
+  appPassword: EmailAppPasswordState;
+  ready: boolean;
 }
 
 export interface Overview {

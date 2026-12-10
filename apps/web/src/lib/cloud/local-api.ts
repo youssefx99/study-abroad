@@ -810,6 +810,15 @@ function handleRuns(method: string, rest: string[], body: Json, query: URLSearch
     return { data: { ...updated, summary: summariseRun(updated), live: false } };
   }
 
+  // POST /runs/:id/items/:targetId/steps/:stepKey/send — direct mail.
+  // There is no mailbox to reach from the hosted workspace.
+  if (method === 'POST' && tail[0] === 'items' && tail[2] === 'steps' && tail[4] === 'send') {
+    throw new LocalApiError(
+      'Direct sending needs the self-hosted app. This hosted workspace cannot connect to Gmail.',
+      501,
+    );
+  }
+
   // PATCH /runs/:id/items/:targetId/steps/:stepKey — an edited draft.
   if (method === 'PATCH' && tail[0] === 'items' && tail[2] === 'steps') {
     const [, targetId, , stepKey] = tail;
@@ -819,7 +828,7 @@ function handleRuns(method: string, rest: string[], body: Json, query: URLSearch
       ...existing,
       items: existing.items.map((item) =>
         item.targetId === targetId
-          ? { ...item, steps: item.steps.map((step) => (step.key === stepKey ? { ...step, output: body.output } : step)) }
+          ? { ...item, steps: item.steps.map((step) => (step.key === stepKey ? { ...step, output: body.output, delivery: null } : step)) }
           : item,
       ),
     });
@@ -906,6 +915,27 @@ function handleSettings(method: string, rest: string[], body: Json, query: URLSe
       clearApiKey(provider);
       return { data: describe(provider) };
     }
+  }
+
+  if (section === 'email') {
+    if (method === 'GET') {
+      return {
+        data: {
+          supported: false,
+          provider: 'gmail',
+          address: stored.emailAddress,
+          fromName: stored.emailFromName,
+          addressEditable: true,
+          appPassword: { present: false, source: 'none', hint: '', editable: false },
+          ready: false,
+        },
+      };
+    }
+
+    throw new LocalApiError(
+      'Direct sending needs the self-hosted app. This hosted workspace keeps your data in the browser and cannot open a connection to Gmail.',
+      501,
+    );
   }
 
   const provider = pickProvider(null);

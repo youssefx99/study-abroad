@@ -23,9 +23,14 @@ import {
   maskApiKey,
   profileSchema,
   targetSchema,
+  emailSettingsInputSchema,
+  emailSendInputSchema,
+  isGmailAppPassword,
+  normaliseAppPassword,
 } from '@flow/shared';
 import { assertGeminiDataPolicy } from '@flow/llm';
 import { resolveEngineSelection, invalidateApiKeyCache } from '@flow/llm/secrets';
+import { sendGmail, verifyGmail } from './email.js';
 import { executeRun } from './runner.js';
 
 /**
@@ -147,6 +152,40 @@ async function describeKeys() {
   };
 }
 
+// --------------------------------------------------------------------------
+// Email sending
+// --------------------------------------------------------------------------
+
+/**
+ * The connected mailbox. Only the address is returned; the app password is a
+ * secret, so the browser learns whether one exists and where it came from.
+ * @param {Awaited<ReturnType<typeof settingsStore.read>>} settings
+ */
+async function describeEmail(settings) {
+  const stored = await readStoredSecrets();
+  const envAddress = (process.env.GMAIL_USER ?? '').trim();
+  const envPassword = normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '');
+  const storedPassword = normaliseAppPassword(stored.gmailAppPassword ?? '');
+
+  const address = envAddress || settings.emailAddress;
+  const password = envPassword || storedPassword;
+
+  return {
+    supported: true,
+    provider: 'gmail',
+    address,
+    fromName: settings.emailFromName,
+    addressEditable: !envAddress,
+    appPassword: {
+      present: Boolean(password),
+      source: envPassword ? 'environment' : storedPassword ? 'settings' : 'none',
+      hint: password ? '•••• •••• •••• ••••' : '',
+      editable: !envPassword,
+    },
+    ready: Boolean(address && password),
+  };
+}
+
 /**
  * One settings payload for both the settings screen and the dashboard, so the
  * active provider, its key, and demo mode can never disagree.
@@ -162,6 +201,7 @@ async function settingsPayload(settings) {
     // existing screen already reads. `providers` carries both for the switcher.
     apiKey: providers[settings.provider],
     providers,
+    email: await describeEmail(settings),
     demoModeActive: settings.demoMode || !selection.hasCredential,
     engine: { provider: selection.provider, model: selection.model },
     dataDir: DATA_DIR,
@@ -320,6 +360,140 @@ app.post(
     }
   }),
 );
+
+// --------------------------------------------------------------------------
+// Email sending
+// --------------------------------------------------------------------------
+
+app.get(
+  '/settings/email',
+  route(async (_req, res) => {
+    await settingsMigration;
+    const settings = await settingsStore.read();
+    res.json(ok(await describeEmail(settings)));
+  }),
+);
+
+/**
+ * Saves the connected mailbox. The address and display name are ordinary
+ * settings; the app password goes to `secrets.json` and is never returned.
+ */
+app.put(
+  '/settings/email',
+  route(async (req, res) => {
+    const input = emailSettingsInputSchema.parse(req.body ?? {});
+    const envAddress = (process.env.GMAIL_USER ?? '').trim();
+    const envPassword = normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '');
+
+    if (envAddress && input.emailAddress !== envAddress) {
+      throw new AppError(
+        'The sending address comes from GMAIL_USER in your environment, so it cannot be changed here. Edit your .env file instead.',
+        409,
+      );
+    }
+
+    const password = normaliseAppPassword(input.appPassword ?? '');
+    if (password) {
+      if (envPassword) {
+        throw new AppError(
+          'The Gmail app password comes from GMAIL_APP_PASSWORD in your environment, so it cannot be changed here. Edit your .env file instead.',
+          409,
+        );
+      }
+      if (!isGmailAppPassword(password)) {
+        throw new AppError(
+          'Gmail app passwords are exactly 16 letters or digits. Google shows them in four groups; the spaces are optional. Create one at myaccount.google.com/apppasswords.',
+          422,
+        );
+      }
+    }
+
+    const updated = await settingsStore.update((current) =>
+      settingsSchema.parse({
+        ...current,
+        emailAddress: envAddress || input.emailAddress,
+        emailFromName: input.emailFromName ?? current.emailFromName,
+        updatedAt: now(),
+      }),
+    );
+
+    if (password) {
+      const existing = await readStoredSecrets();
+      await mkdir(DATA_DIR, { recursive: true });
+      await writeFile(
+        SECRETS_FILE,
+        JSON.stringify({ ...existing, gmailAppPassword: password, updatedAt: now() }, null, 2),
+        { encoding: 'utf-8', mode: 0o600 },
+      );
+      logger.info('Gmail app password updated');
+    }
+
+    res.json(ok(await describeEmail(updated)));
+  }),
+);
+
+app.delete(
+  '/settings/email',
+  route(async (_req, res) => {
+    if (normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '')) {
+      throw new AppError(
+        'The Gmail app password comes from GMAIL_APP_PASSWORD in your environment. Remove it from your .env file to disconnect.',
+        409,
+      );
+    }
+
+    const existing = await readStoredSecrets();
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFile(
+      SECRETS_FILE,
+      JSON.stringify({ ...existing, gmailAppPassword: '', updatedAt: now() }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
+
+    const updated = await settingsStore.update((current) =>
+      settingsSchema.parse({ ...current, emailAddress: '', emailFromName: '', updatedAt: now() }),
+    );
+
+    logger.info('Gmail connection removed');
+    res.json(ok(await describeEmail(updated)));
+  }),
+);
+
+/** Signs in to Gmail without sending, so a wrong password is caught here. */
+app.post(
+  '/settings/email/test',
+  route(async (_req, res) => {
+    await settingsMigration;
+    const settings = await settingsStore.read();
+    const email = await describeEmail(settings);
+
+    if (!email.ready) {
+      res.json(
+        ok({
+          ok: false,
+          message: 'Add your Gmail address and a 16-character app password first.',
+          ...email,
+        }),
+      );
+      return;
+    }
+
+    try {
+      await verifyGmail({ user: email.address, appPassword: await currentAppPassword() });
+      res.json(ok({ ok: true, message: `Gmail accepted the sign-in for ${email.address}.`, ...email }));
+    } catch (error) {
+      res.json(ok({ ok: false, message: getErrorMessage(error), ...email }));
+    }
+  }),
+);
+
+/** The effective app password, preferring the environment over the stored one. */
+async function currentAppPassword() {
+  const envPassword = normaliseAppPassword(process.env.GMAIL_APP_PASSWORD ?? '');
+  if (envPassword) return envPassword;
+  const stored = await readStoredSecrets();
+  return normaliseAppPassword(stored.gmailAppPassword ?? '');
+}
 
 // --------------------------------------------------------------------------
 // Runs
@@ -590,7 +764,13 @@ app.patch(
         item.targetId === req.params.targetId
           ? {
               ...item,
-              steps: item.steps.map((step) => (step.key === req.params.stepKey ? { ...step, output } : step)),
+              steps: item.steps.map((step) =>
+                step.key === req.params.stepKey
+                  // The sent text no longer matches the stored text, so the
+                  // previous delivery record would be misleading.
+                  ? { ...step, output, delivery: null }
+                  : step,
+              ),
             }
           : item,
       ),
@@ -600,6 +780,102 @@ app.patch(
     if (!item) throw new NotFoundError('Target in this run', req.params.targetId);
 
     res.json(ok(item.steps.find((s) => s.key === req.params.stepKey)));
+  }),
+);
+
+/**
+ * Sends a reviewed message through the connected Gmail account.
+ *
+ * Editing and sending are one action: the body and subject in the request
+ * become the stored step output, so the run records exactly what went out.
+ */
+app.post(
+  '/runs/:id/items/:targetId/steps/:stepKey/send',
+  route(async (req, res) => {
+    const input = emailSendInputSchema.parse(req.body ?? {});
+    const record = await runs.findById(req.params.id);
+    if (!record) throw new NotFoundError('Run', req.params.id);
+
+    const run = hydrate(record);
+    if (active.has(run.id)) {
+      throw new AppError('This run is still going. Wait for it to finish before sending.', 409);
+    }
+
+    const item = run.items.find((i) => i.targetId === req.params.targetId);
+    if (!item) throw new NotFoundError('Target in this run', req.params.targetId);
+
+    const step = item.steps.find((s) => s.key === req.params.stepKey);
+    if (!step) throw new NotFoundError('Step in this run', req.params.stepKey);
+    if (step.status !== 'succeeded') {
+      throw new AppError('That step has not produced a message yet.', 409);
+    }
+
+    const settings = await settingsStore.read();
+    const email = await describeEmail(settings);
+    if (!email.ready) {
+      throw new AppError('Connect your Gmail account under Settings -> Email sending before sending.', 409);
+    }
+
+    let result;
+    try {
+      result = await sendGmail({
+        user: email.address,
+        appPassword: await currentAppPassword(),
+        fromName: settings.emailFromName || run.profileName,
+        to: input.to,
+        subject: input.subject,
+        body: input.body,
+      });
+    } catch (error) {
+      const message = getErrorMessage(error);
+      await emit(run.id, {
+        type: 'email.failed',
+        level: 'warning',
+        message: `Could not send to ${input.to}: ${message}`,
+        targetId: item.targetId,
+        stepKey: step.key,
+      });
+      throw new AppError(message, 502);
+    }
+
+    const delivery = {
+      provider: 'gmail',
+      from: email.address,
+      to: input.to,
+      subject: input.subject,
+      messageId: result.messageId,
+      at: now(),
+    };
+
+    const wordCount = String(input.body).trim().split(/\s+/).filter(Boolean).length;
+
+    await patchItem(run.id, item.targetId, (current) => ({
+      ...current,
+      steps: current.steps.map((s) =>
+        s.key === step.key
+          ? {
+              ...s,
+              output: {
+                ...(s.output && typeof s.output === 'object' ? s.output : {}),
+                subject: input.subject,
+                body: input.body,
+                word_count: wordCount,
+              },
+              delivery,
+            }
+          : s,
+      ),
+    }));
+
+    await emit(run.id, {
+      type: 'email.sent',
+      level: 'success',
+      message: `Sent "${input.subject || '(no subject)'}" to ${input.to}.`,
+      targetId: item.targetId,
+      stepKey: step.key,
+    });
+
+    res.json(ok(delivery));
   }),
 );
 

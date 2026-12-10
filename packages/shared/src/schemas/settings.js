@@ -29,9 +29,50 @@ export const settingsSchema = z.object({
   demoMode: z.boolean().default(false),
   /** Models the picker offers, on top of the built-in suggestions. */
   customModels: z.array(trimmed.max(120)).default([]),
+
+  /**
+   * Where direct mail is sent from. Only the address and display name live in
+   * settings; the app password is a secret and never leaves `secrets.json`.
+   */
+  emailAddress: trimmed.max(320).default(''),
+  emailFromName: trimmed.max(120).default(''),
 });
 
 export const settingsPatchSchema = settingsSchema.omit({ updatedAt: true }).partial();
+
+/** The connection panel writes the address and display name; the password is optional. */
+export const emailSettingsInputSchema = z.object({
+  emailAddress: z.string().trim().email('Enter a valid email address').max(320),
+  emailFromName: z.string().trim().max(120).default(''),
+  appPassword: z.string().trim().max(200).optional(),
+});
+
+/** A message reviewed in the send dialog, with any edits the applicant made. */
+export const emailSendInputSchema = z.object({
+  to: z.string().trim().email('Enter a valid recipient address').max(320),
+  subject: z.string().trim().max(500).default(''),
+  body: z.string().trim().min(1, 'The message is empty').max(100_000),
+});
+
+/**
+ * Google shows an app password in four groups of four. Removing the spaces
+ * means a pasted password works whether or not the spaces come with it.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normaliseAppPassword(value) {
+  return String(value ?? '').replace(/\s+/g, '');
+}
+
+/**
+ * Gmail app passwords are exactly sixteen letters or digits. Checking here
+ * turns "Invalid login" at send time into a useful message at save time.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isGmailAppPassword(value) {
+  return /^[a-z0-9]{16}$/i.test(normaliseAppPassword(value));
+}
 
 export const apiKeyInputSchema = z.object({
   apiKey: trimmed.min(20, 'That does not look like a complete API key').max(400),

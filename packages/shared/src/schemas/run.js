@@ -11,6 +11,19 @@ export const usageSchema = z.object({
   model: trimmed.default(''),
 });
 
+/**
+ * A successful delivery through the applicant's own mailbox. Kept on the step
+ * so the run stays a record of what was actually sent, not only generated.
+ */
+export const deliverySchema = z.object({
+  provider: z.literal('gmail').default('gmail'),
+  from: trimmed.default(''),
+  to: trimmed,
+  subject: trimmed.default(''),
+  messageId: trimmed.default(''),
+  at: trimmed,
+});
+
 export const runStepSchema = z.object({
   key: trimmed,
   title: trimmed,
@@ -26,6 +39,8 @@ export const runStepSchema = z.object({
   output: z.any().nullable().default(null),
   /** Variables the template asked for but the context did not supply. */
   missingVariables: z.array(trimmed).default([]),
+  /** Set once the reviewed message is sent through a connected mailbox. */
+  delivery: deliverySchema.nullable().default(null),
   error: trimmed.nullable().default(null),
 });
 

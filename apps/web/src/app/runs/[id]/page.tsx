@@ -12,6 +12,7 @@ import {
   AlertTriangle,
   Terminal,
   Mail,
+  Send,
   ChevronRight,
   Save,
   Pencil,
@@ -25,6 +26,7 @@ import { Button } from '@/components/ui/button';
 import { Textarea, Input, Select } from '@/components/ui/field';
 import { Panel, Tabs, TabsList, TabsTrigger, TabsContent, Badge, Notice, Progress, Tooltip, EmptyState } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
+import { SendEmailDialog } from '@/components/send-email-dialog';
 import {
   PageBody,
   PageHeader,
@@ -478,6 +480,12 @@ function TargetResult({ runId, item, onSaved }: { runId: string; item: RunItem; 
 
   const totalTokens = item.steps.reduce((sum, step) => sum + (step.usage?.totalTokens ?? 0), 0);
 
+  // Only the last step that produced a message can be sent. That is the
+  // reviewed version in the normal pipeline; showing Send on the raw draft as
+  // well would invite sending a message that was about to be rewritten.
+  const lastMessageKey =
+    [...item.steps].reverse().find((step) => step.status === 'succeeded' && isMessage(step.output))?.key ?? null;
+
   return (
     <Panel className="overflow-hidden">
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--color-border)] px-5 py-4">
@@ -513,7 +521,13 @@ function TargetResult({ runId, item, onSaved }: { runId: string; item: RunItem; 
 
         {item.steps.map((step) => (
           <TabsContent key={step.key} value={step.key} className="p-5">
-            <StepPanel runId={runId} targetId={item.targetId} step={step} onSaved={onSaved} />
+            <StepPanel
+              runId={runId}
+              targetId={item.targetId}
+              step={step}
+              canSend={step.key === lastMessageKey}
+              onSaved={onSaved}
+            />
           </TabsContent>
         ))}
       </Tabs>
@@ -555,11 +569,13 @@ function StepPanel({
   runId,
   targetId,
   step,
+  canSend,
   onSaved,
 }: {
   runId: string;
   targetId: string;
   step: RunStep;
+  canSend: boolean;
   onSaved: () => void;
 }) {
   const [view, setView] = React.useState<'formatted' | 'json'>('formatted');
@@ -647,7 +663,14 @@ function StepPanel({
       {view === 'json' ? (
         <JsonBlock value={step.output} filename={`${targetId}-${step.key}.json`} />
       ) : isMessage(step.output) ? (
-        <MessageEditor runId={runId} targetId={targetId} step={step} output={step.output} onSaved={onSaved} />
+        <MessageEditor
+          runId={runId}
+          targetId={targetId}
+          step={step}
+          canSend={canSend}
+          output={step.output}
+          onSaved={onSaved}
+        />
       ) : (
         <StructuredOutput value={step.output} />
       )}
@@ -666,12 +689,14 @@ function MessageEditor({
   runId,
   targetId,
   step,
+  canSend,
   output,
   onSaved,
 }: {
   runId: string;
   targetId: string;
   step: RunStep;
+  canSend: boolean;
   output: { subject: string; body: string } & Record<string, unknown>;
   onSaved: () => void;
 }) {
@@ -680,6 +705,7 @@ function MessageEditor({
   const [subject, setSubject] = React.useState(output.subject);
   const [body, setBody] = React.useState(output.body);
   const [saving, setSaving] = React.useState(false);
+  const [sending, setSending] = React.useState(false);
 
   // Only resync while the editor is closed. A concurrent update from another
   // tab must not replace text someone is part-way through writing.
@@ -722,6 +748,18 @@ function MessageEditor({
           </div>
 
           <div className="flex items-center gap-1">
+            {canSend && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setSending(true)}
+                disabled={editing}
+                title={editing ? 'Save your edits before sending' : 'Send from your connected Gmail account'}
+              >
+                <Send />
+                {step.delivery ? 'Send again' : 'Send'}
+              </Button>
+            )}
             <CopyButton value={plainText} label="Copy message" />
             <Button
               variant="ghost"
@@ -773,6 +811,13 @@ function MessageEditor({
           </div>
         </div>
       </div>
+
+      {step.delivery && (
+        <Notice tone="positive" icon={<Mail />}>
+          Sent to <span className="font-medium">{step.delivery.to}</span> on{' '}
+          {new Date(step.delivery.at).toLocaleString()}.
+        </Notice>
+      )}
 
       {/* Verification affordances. The model is told to list what it claimed, so
           the applicant can check facts before their name is attached to them. */}
@@ -833,6 +878,17 @@ function MessageEditor({
           </dl>
         </details>
       )}
+
+      <SendEmailDialog
+        runId={runId}
+        targetId={targetId}
+        step={step}
+        defaultSubject={subject}
+        defaultBody={body}
+        open={sending}
+        onClose={() => setSending(false)}
+        onSent={() => onSaved()}
+      />
     </div>
   );
 }
