@@ -152,7 +152,12 @@ export function startLocalRun(input: StartRunInput): Run {
   const targets = input.targetIds.map((id) => targetRows.find((t) => t.id === id)).filter(Boolean) as typeof targetRows;
   if (!targets.length) throw new LocalApiError('None of the selected targets could be loaded.', 422);
 
-  const hasKey = Boolean(getApiKey());
+  // The saved provider decides which key and model every step uses. Snapshot
+  // it now: a run that switched engines halfway would be impossible to explain.
+  const provider = stored.provider === 'sovereign' ? 'sovereign' : 'openai';
+  const model = provider === 'sovereign' ? stored.sovereignModel : stored.openaiModel;
+  const apiKey = getApiKey(provider);
+  const hasKey = Boolean(apiKey);
 
   const options = runOptionsSchema.parse({
     concurrency: stored.defaultConcurrency,
@@ -196,10 +201,16 @@ export function startLocalRun(input: StartRunInput): Run {
   active.set(run.id, entry);
   persist(entry.run);
 
-  track('run_started', { props: { targets: targets.length, steps: plan.steps.length, demo: options.demoMode } });
-  void execute(entry, profile, targets, plan);
+  track('run_started', { props: { targets: targets.length, steps: plan.steps.length, demo: options.demoMode, provider } });
+  void execute(entry, profile, targets, plan, { provider, model, apiKey });
 
   return entry.run;
+}
+
+interface EngineSelection {
+  provider: 'openai' | 'sovereign';
+  model: string;
+  apiKey: string;
 }
 
 async function execute(
@@ -207,9 +218,10 @@ async function execute(
   profile: ReturnType<typeof profileSchema.parse>,
   targets: ReturnType<typeof targetSchema.parse>[],
   plan: ReturnType<typeof buildPlan>,
+  selection: EngineSelection,
 ): Promise<void> {
   const { options } = entry.run;
-  const apiKey = getApiKey();
+  const { apiKey, provider, model } = selection;
   let consecutiveFailures = 0;
   let halted = false;
 
@@ -284,7 +296,7 @@ async function execute(
             completionTokens: Math.round(text.length / 4),
             reasoningTokens: 0,
             totalTokens: Math.round((system.text.length + user.text.length + text.length) / 4),
-            model: `${step.config.model} (demo)`,
+            model: `${model} (demo)`,
           };
         } else {
           const response = await fetch('/api/execute', {
@@ -293,6 +305,8 @@ async function execute(
             signal: entry.controller.signal,
             body: JSON.stringify({
               apiKey,
+              provider,
+              model,
               step: {
                 key: step.key,
                 title: step.title,

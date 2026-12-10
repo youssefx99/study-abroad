@@ -1,4 +1,6 @@
 import { httpJson } from '@flow/service-kit';
+import { activeChatEngine, paceRequest, requestIntervalMs } from '@flow/llm';
+import { resolveEngineSelection } from '@flow/llm/secrets';
 import {
   serviceUrl,
   getErrorMessage,
@@ -91,6 +93,22 @@ export async function executeRun({ run, profile, targets, plan, signal, logger, 
     message: `Starting ${plan.steps.length} step${plan.steps.length === 1 ? '' : 's'} across ${targets.length} target${targets.length === 1 ? '' : 's'}${options.demoMode ? ' in demo mode' : ''}.`,
   });
 
+  // The free engine's quota is counted in requests per minute, not in targets.
+  // Spacing dispatch here — in the one process that talks to every stage — is
+  // what keeps concurrent targets from spending the minute's budget at once.
+  const selection = await resolveEngineSelection();
+  const chatEngine = activeChatEngine(selection.provider);
+  const chatLabel = chatEngine === 'sovereign' ? 'SovereignEG' : 'Gemini';
+  if (!options.demoMode && chatEngine && requestIntervalMs(chatEngine) > 0) {
+    onEvent({
+      type: 'run.pacing',
+      level: 'info',
+      message: `${chatLabel}'s free tier meters requests, so steps are spaced about ${Math.round(
+        requestIntervalMs(chatEngine) / 1000,
+      )}s apart. The run takes longer but stays inside the quota.`,
+    });
+  }
+
   await pool(targets, options.concurrency, async (target) => {
     if (signal.aborted || stopped) {
       await onItemChange(target.id, (item) => ({ ...item, status: 'skipped' }));
@@ -125,6 +143,19 @@ export async function executeRun({ run, profile, targets, plan, signal, logger, 
 
       try {
         const context = buildContext({ profile, target, options, stepOutputs });
+
+        if (!options.demoMode && chatEngine) {
+          const waitedMs = await paceRequest(chatEngine, signal);
+          if (waitedMs >= 2_000) {
+            onEvent({
+              type: 'run.pacing',
+              level: 'info',
+              message: `Waiting ${Math.round(waitedMs / 1000)}s to stay inside ${chatLabel}'s free request quota.`,
+              targetId: target.id,
+              stepKey: step.key,
+            });
+          }
+        }
 
         const response = await httpJson(`${serviceUrl(step.service)}/execute`, {
           method: 'POST',

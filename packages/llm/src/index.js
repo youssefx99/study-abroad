@@ -1,17 +1,97 @@
 import OpenAI from 'openai';
 import { AppError, getErrorMessage } from '@flow/shared';
 import { generateDemoOutput } from './demo.js';
+import { runOpencodePrompt } from './opencode.js';
+import { runGeminiPrompt } from './gemini.js';
+import { runSovereignPrompt } from './sovereign.js';
 
 export { generateDemoOutput } from './demo.js';
+export { assertGeminiDataPolicy } from './gemini.js';
+export { paceRequest, requestIntervalMs } from './throttle.js';
 
 /**
  * The single place the platform talks to a model.
  *
- * Two engines sit behind one function. The live engine calls the OpenAI
+ * Five engines sit behind one function. The live engine calls the OpenAI
  * Responses API; the demo engine synthesises structurally valid output from the
- * same JSON schema. Every screen, pipeline, and export therefore works before
- * an API key exists, which is what makes the product explorable on first run.
+ * same JSON schema; the dev-only OpenCode engine routes the prompt through the
+ * local OpenCode client, whose free models cost nothing; and two dev-only
+ * chat-completions engines use free tiers through OpenAI-compatible endpoints —
+ * Gemini on Google's, and SovereignEG's Student plan on Qwen3.8. Every screen,
+ * pipeline, and export therefore works before an API key exists, which is what
+ * makes the product explorable on first run.
  */
+
+/**
+ * Whether model calls should ride the local OpenCode client instead of the
+ * OpenAI API. Opt-in per deployment through the environment, and meant for
+ * local development: hosted mode cannot spawn processes and this path has no
+ * web search or guaranteed structured output.
+ * @returns {boolean}
+ */
+export function isOpencodeEngine() {
+  return process.env.FLOW_LLM_ENGINE?.trim().toLowerCase() === 'opencode';
+}
+
+/**
+ * Whether model calls should use Google's free Gemini tier. Dev-only for the
+ * same reason as the OpenCode engine: the free tier's quota is small and its
+ * prompts may be used to improve Google products.
+ * @returns {boolean}
+ */
+export function isGeminiEngine() {
+  return process.env.FLOW_LLM_ENGINE?.trim().toLowerCase() === 'gemini';
+}
+
+/**
+ * Whether model calls should use SovereignEG's Student plan. Same shape as the
+ * Gemini engine: OpenAI-compatible Chat Completions, a free daily allowance, and
+ * no local process. The allowance resets at 00:00 Cairo time.
+ * @returns {boolean}
+ */
+export function isSovereignEngine() {
+  return process.env.FLOW_LLM_ENGINE?.trim().toLowerCase() === 'sovereign';
+}
+
+/**
+ * The chat-completions engine in use, or `null` when the live OpenAI path or the
+ * local OpenCode client answers instead. The orchestrator uses this to pace
+ * dispatch for the two free-quota providers.
+ *
+ * A provider passed explicitly (the choice saved under Settings) beats the
+ * FLOW_LLM_ENGINE environment variable, so the UI switch actually decides where
+ * prompts go. OpenCode and Gemini remain environment-only development engines.
+ *
+ * @param {'openai' | 'sovereign' | 'gemini' | 'opencode' | null | undefined} [provider]
+ * @returns {'gemini' | 'sovereign' | null}
+ */
+export function activeChatEngine(provider) {
+  if (provider === 'sovereign') return 'sovereign';
+  if (provider === 'gemini') return 'gemini';
+  if (provider) return null;
+  if (isSovereignEngine()) return 'sovereign';
+  if (isGeminiEngine()) return 'gemini';
+  return null;
+}
+
+/**
+ * The model label for logs and screens. A step stores an OpenAI model id, so
+ * printing it while a dev engine answers the call claims a model that never
+ * ran. This resolves the engine actually in use.
+ * @param {string} stepModel
+ * @param {'openai' | 'sovereign' | 'gemini' | 'opencode' | null | undefined} [provider]
+ * @returns {string}
+ */
+export function describeEngineModel(stepModel, provider) {
+  const resolved =
+    provider ??
+    (isSovereignEngine() ? 'sovereign' : isGeminiEngine() ? 'gemini' : isOpencodeEngine() ? 'opencode' : 'openai');
+
+  if (resolved === 'sovereign' || resolved === 'gemini' || resolved === 'opencode') {
+    return `${stepModel} (${resolved})`;
+  }
+  return stepModel;
+}
 
 /** @type {OpenAI | null} */
 let cachedClient = null;
@@ -150,13 +230,17 @@ function parseJsonOutput(text) {
  *   outputSchema?: Record<string, unknown> | null,
  *   schemaName?: string,
  *   apiKey?: string | null,
+ *   provider?: 'openai' | 'sovereign' | 'gemini' | 'opencode' | null,
+ *   model?: string | null,
+ *   baseUrl?: string | null,
+ *   pace?: boolean,
  *   demoMode?: boolean,
  *   demoSeed?: string,
  *   demoHints?: { targetName?: string, organization?: string, applicantName?: string, focus?: string },
  *   signal?: AbortSignal,
  *   logger?: { info: (m: string) => void, warn: (m: string) => void, debug: (m: string) => void }
  * }} request
- * @returns {Promise<{ output: unknown, text: string, usage: ReturnType<typeof readUsage>, engine: 'live' | 'demo' }>}
+ * @returns {Promise<{ output: unknown, text: string, usage: ReturnType<typeof readUsage>, engine: 'live' | 'demo' | 'opencode' | 'gemini' | 'sovereign' }>}
  */
 export async function runPrompt(request) {
   const {
@@ -166,6 +250,10 @@ export async function runPrompt(request) {
     outputSchema = null,
     schemaName = 'structured_output',
     apiKey,
+    provider,
+    model: requestedModel,
+    baseUrl,
+    pace,
     demoMode = false,
     demoSeed = '',
     demoHints = {},
@@ -177,10 +265,24 @@ export async function runPrompt(request) {
     throw new AppError('The rendered prompt was empty. Check the template for this step.', 422);
   }
 
-  const shouldDemo = demoMode || !apiKey;
+  // An explicit provider is the user's saved choice and outranks the
+  // environment. Without one, fall back to the existing dev-engine switch.
+  const engine =
+    provider === 'sovereign' || provider === 'gemini' || provider === 'opencode' || provider === 'openai'
+      ? provider
+      : isSovereignEngine()
+        ? 'sovereign'
+        : isGeminiEngine()
+          ? 'gemini'
+          : isOpencodeEngine()
+            ? 'opencode'
+            : 'openai';
+
+  const model = requestedModel?.trim() || config.model;
+  const shouldDemo = demoMode || (engine === 'openai' && !apiKey) || (engine === 'sovereign' && !apiKey && !request.demoMode);
 
   if (shouldDemo) {
-    logger?.debug(`demo engine (${config.model})`);
+    logger?.debug(`demo engine (${model})`);
     const started = Date.now();
     // A short delay keeps the live console readable; without it every step
     // completes in the same millisecond and the progress UI looks broken.
@@ -199,8 +301,83 @@ export async function runPrompt(request) {
         completionTokens: Math.round(text.length / 4),
         reasoningTokens: 0,
         totalTokens: approxPrompt + Math.round(text.length / 4),
-        model: `${config.model} (demo)`,
+        model: `${model} (demo)`,
       },
+      durationMs: Date.now() - started,
+    };
+  }
+
+  if (engine === 'opencode') {
+    // With the dev engine the model id must be an OpenCode id; the stored
+    // settings default to OpenAI names, so the env override decides.
+    const modelId = process.env.FLOW_OPENCODE_MODEL?.trim() || model;
+    if (config.webSearch) {
+      logger?.warn(`"${model}" asked for web search, which the opencode engine cannot do; it ran without.`);
+    }
+
+    const started = Date.now();
+    const { text } = await runOpencodePrompt({ systemPrompt, userPrompt, model: modelId, signal, logger });
+
+    return {
+      output: outputSchema ? parseJsonOutput(text) : text,
+      text,
+      usage: {
+        promptTokens: Math.round((systemPrompt.length + userPrompt.length) / 4),
+        completionTokens: Math.round(text.length / 4),
+        reasoningTokens: 0,
+        totalTokens: Math.round((systemPrompt.length + userPrompt.length + text.length) / 4),
+        model: `${modelId} (opencode)`,
+      },
+      engine: 'opencode',
+      durationMs: Date.now() - started,
+    };
+  }
+
+  if (engine === 'sovereign') {
+    if (config.webSearch) {
+      logger?.warn(`"${model}" asked for web search, which the sovereign engine cannot do itself; it ran without.`);
+    }
+    const started = Date.now();
+    const { text, usage } = await runSovereignPrompt({
+      systemPrompt,
+      userPrompt,
+      config,
+      outputSchema,
+      schemaName,
+      apiKey,
+      model,
+      baseUrl,
+      pace,
+      signal,
+      logger,
+    });
+
+    return {
+      output: outputSchema ? parseJsonOutput(text) : text,
+      text,
+      usage,
+      engine: 'sovereign',
+      durationMs: Date.now() - started,
+    };
+  }
+
+  if (engine === 'gemini') {
+    const started = Date.now();
+    const { text, usage } = await runGeminiPrompt({
+      systemPrompt,
+      userPrompt,
+      config,
+      outputSchema,
+      schemaName,
+      signal,
+      logger,
+    });
+
+    return {
+      output: outputSchema ? parseJsonOutput(text) : text,
+      text,
+      usage,
+      engine: 'gemini',
       durationMs: Date.now() - started,
     };
   }
@@ -209,7 +386,7 @@ export async function runPrompt(request) {
 
   /** @type {Record<string, unknown>} */
   const payload = {
-    model: config.model,
+    model,
     input: systemPrompt
       ? [
           { role: 'system', content: systemPrompt },
@@ -241,13 +418,13 @@ export async function runPrompt(request) {
       onRetry: (attempt, delay, reason) => logger?.warn(`model call failed (${reason}); retry ${attempt} in ${delay}ms`),
     },
   ).catch((error) => {
-    throw translateOpenAiError(error, config.model);
+    throw translateOpenAiError(error, model);
   });
 
   const text = readText(response);
   const output = outputSchema ? parseJsonOutput(text) : text;
 
-  return { output, text, usage: readUsage(response, config.model), engine: 'live' };
+  return { output, text, usage: readUsage(response, model), engine: 'live' };
 }
 
 /**

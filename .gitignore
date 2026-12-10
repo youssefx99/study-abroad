@@ -10,8 +10,9 @@ node_modules/
 data/secrets.json
 
 # runtime data store (seeded on first run)
-data/*.json
+**/data/*.json
 !data/.gitkeep
+contacts/
 
 # next.js
 apps/web/.next/
@@ -44,3 +45,6 @@ docs/
 
 # crash dumps
 *.stackdump
+
+# Handoff document
+HANDOFF.md

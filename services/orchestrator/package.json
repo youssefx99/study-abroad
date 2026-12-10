@@ -10,6 +10,7 @@
     "@flow/service-kit": "*",
     "@flow/store": "*",
     "@flow/llm": "*",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "nodemailer": "^10.6.6"
   }
 }

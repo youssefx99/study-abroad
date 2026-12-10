@@ -1,6 +1,7 @@
 import { NextResponse, after } from 'next/server';
 import OpenAI from 'openai';
-import { resolveModelConfig, estimateCostUsd } from '@flow/shared';
+import { DEFAULT_MODEL, DEFAULT_SOVEREIGN_MODEL, resolveModelConfig, estimateCostUsd } from '@flow/shared';
+import { runChatPrompt } from '@flow/llm/chat-completions';
 import { cleanId, recordEvent, requestContext } from '@/lib/analytics/record';
 
 /**
@@ -29,6 +30,8 @@ export const maxDuration = 300;
 
 interface ExecuteBody {
   apiKey?: string;
+  provider?: 'openai' | 'sovereign';
+  model?: string;
   demoMode?: boolean;
   step?: {
     key?: string;
@@ -174,25 +177,88 @@ export async function POST(request: Request) {
     return fail(`Step "${step?.title ?? step?.key ?? 'unknown'}" has an empty prompt. Open it in the Prompt studio and add one.`, 422);
   }
 
-  // Decided from code, never from the request. A workspace stored before the
-  // model settings were fixed still holds the old values, and honouring them
-  // is how a run ends up sending a parameter the model rejects.
-  const config = resolveModelConfig(step.config);
+  // The caller's saved provider decides where the prompt goes. Decided from
+  // code for everything else, never from the request: a workspace stored before
+  // the model settings were fixed still holds the old values, and honouring
+  // those is how a run ends up sending a parameter the model rejects.
+  const provider = body.provider === 'sovereign' ? 'sovereign' : 'openai';
+  const model = body.model?.trim() || (provider === 'sovereign' ? DEFAULT_SOVEREIGN_MODEL : DEFAULT_MODEL);
+  const config = { ...resolveModelConfig(step.config), model };
 
   // Demo output is produced in the browser, so reaching here without a key
   // means the caller genuinely intended a live call and has none.
   const apiKey = body.apiKey?.trim();
   if (!apiKey) {
+    const label = provider === 'sovereign' ? 'SovereignEG' : 'OpenAI';
     return fail(
-      'No API key was supplied. Open Settings and add your own OpenAI key — this app never uses a key belonging to whoever deployed it.',
+      `No API key was supplied. Open Settings and add your own ${label} key — this app never uses a key belonging to whoever deployed it.`,
       401,
     );
+  }
+
+  // Usage analytics: who spent how many tokens on which step. Ids and counts
+  // only — never the key, the prompt, or the output — and written after the
+  // response is sent, so it costs the caller no time.
+  const optedOut = request.headers.get('x-flow-analytics') === 'off';
+  const context = requestContext(request);
+  const measure = (ok: boolean, usage: ReturnType<typeof readUsage> | null, errorCode?: string) => {
+    if (optedOut) return;
+    after(() =>
+      recordEvent({
+        type: 'model_call',
+        visitorId: cleanId(request.headers.get('x-flow-visitor')),
+        sessionId: cleanId(request.headers.get('x-flow-session')),
+        name: String(step.key ?? 'unknown').slice(0, 60),
+        model,
+        ok,
+        errorCode: errorCode ?? null,
+        country: context.country,
+        device: context.device,
+        inputTokens: usage?.promptTokens,
+        outputTokens: usage?.completionTokens,
+        reasoningTokens: usage?.reasoningTokens,
+        totalTokens: usage?.totalTokens,
+        costUsd: usage ? estimateCostUsd(usage) : 0,
+        durationMs: Date.now() - started,
+        props: { provider, ...(config.webSearch ? { webSearch: true } : {}) },
+      }),
+    );
+  };
+
+  // SovereignEG speaks Chat Completions, not the Responses API. The shared
+  // adapter owns pacing, retries, and the provider's error translation; the
+  // visitor's key is passed in, not read from the server's environment.
+  if (provider === 'sovereign') {
+    try {
+      const { text, usage } = await runChatPrompt('sovereign', {
+        systemPrompt: step.systemPrompt ?? '',
+        userPrompt: step.userPrompt,
+        config,
+        outputSchema: step.outputSchema ?? null,
+        schemaName: String(step.key ?? 'structured_output').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60) || 'structured_output',
+        apiKey,
+        model,
+        pace: false,
+      });
+      const output = step.outputSchema ? parseJsonOutput(text) : text;
+      measure(true, usage);
+
+      return NextResponse.json({
+        success: true,
+        data: { stepKey: step.key, output, engine: 'sovereign', usage, durationMs: Date.now() - started },
+      });
+    } catch (error) {
+      const status = typeof (error as { status?: number })?.status === 'number' ? (error as { status: number }).status : 502;
+      const message = error instanceof Error ? error.message : 'The SovereignEG model call failed.';
+      measure(false, null, 'provider');
+      return fail(message, status);
+    }
   }
 
   const client = new OpenAI({ apiKey, maxRetries: 1 });
 
   const payload: Record<string, unknown> = {
-    model: config.model,
+    model,
     input: step.systemPrompt?.trim()
       ? [
           { role: 'system', content: step.systemPrompt },
@@ -218,35 +284,6 @@ export async function POST(request: Request) {
     };
   }
 
-  // Usage analytics: who spent how many tokens on which step. Ids and counts
-  // only — never the key, the prompt, or the output — and written after the
-  // response is sent, so it costs the caller no time.
-  const optedOut = request.headers.get('x-flow-analytics') === 'off';
-  const context = requestContext(request);
-  const measure = (ok: boolean, usage: ReturnType<typeof readUsage> | null, errorCode?: string) => {
-    if (optedOut) return;
-    after(() =>
-      recordEvent({
-        type: 'model_call',
-        visitorId: cleanId(request.headers.get('x-flow-visitor')),
-        sessionId: cleanId(request.headers.get('x-flow-session')),
-        name: String(step.key ?? 'unknown').slice(0, 60),
-        model: config.model,
-        ok,
-        errorCode: errorCode ?? null,
-        country: context.country,
-        device: context.device,
-        inputTokens: usage?.promptTokens,
-        outputTokens: usage?.completionTokens,
-        reasoningTokens: usage?.reasoningTokens,
-        totalTokens: usage?.totalTokens,
-        costUsd: usage ? estimateCostUsd(usage) : 0,
-        durationMs: Date.now() - started,
-        props: config.webSearch ? { webSearch: true } : null,
-      }),
-    );
-  };
-
   let response: unknown = null;
 
   try {
@@ -254,7 +291,7 @@ export async function POST(request: Request) {
     const text = readText(response);
     const output = step.outputSchema ? parseJsonOutput(text) : text;
 
-    const usage = readUsage(response, config.model);
+    const usage = readUsage(response, model);
     measure(true, usage);
 
     return NextResponse.json({
@@ -268,9 +305,9 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
-    const { message, status, code } = describeError(error, config.model);
+    const { message, status, code } = describeError(error, model);
     // A response that arrived but could not be parsed was still billed.
-    measure(false, response ? readUsage(response, config.model) : null, response ? 'bad_output' : code);
+    measure(false, response ? readUsage(response, model) : null, response ? 'bad_output' : code);
     // Nothing about the key is logged, here or anywhere else in this route.
     return fail(message, status);
   }

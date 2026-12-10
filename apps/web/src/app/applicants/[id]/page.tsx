@@ -556,6 +556,17 @@ export default function ApplicantEditorPage({ params }: { params: Promise<{ id: 
                     text verbatim. If something reads oddly here, it will read oddly in the draft.
                   </Notice>
 
+                  {data?.documents.some((d) => d.kind === 'cv' && d.text.trim()) &&
+                    (data.education.length > 0 ||
+                      data.experience.length > 0 ||
+                      data.publications.length > 0 ||
+                      data.skills.length > 0) && (
+                      <Notice tone="neutral" title="Your CV is not repeated here">
+                        Its education, experience, publications, and skills are already laid out above. The CV text stays saved
+                        with the profile.
+                      </Notice>
+                    )}
+
                   {dirty && (
                     <Notice tone="warning">Save your changes to see them reflected in this preview.</Notice>
                   )}
@@ -602,7 +613,7 @@ export default function ApplicantEditorPage({ params }: { params: Promise<{ id: 
                     ) : (
                       <Circle className="mt-px size-3.5 shrink-0 text-[var(--color-text-faint)]" />
                     )}
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <p
                         className={cn(
                           'text-[0.8125rem]',
@@ -613,6 +624,18 @@ export default function ApplicantEditorPage({ params }: { params: Promise<{ id: 
                       </p>
                       {!check.done && <p className="text-[0.6875rem] leading-relaxed text-[var(--color-text-faint)]">{check.hint}</p>}
                     </div>
+                    {/* The CV text has no tab of its own: it only arrives through
+                        the import dialog. Point straight at it from the checklist
+                        instead of leaving people hunting for a missing field. */}
+                    {!check.done && check.key === 'documents' && (
+                      <button
+                        type="button"
+                        onClick={() => setImporting(true)}
+                        className="shrink-0 text-[0.6875rem] font-medium text-[var(--color-accent)] transition-colors hover:text-[var(--color-text)]"
+                      >
+                        Import
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

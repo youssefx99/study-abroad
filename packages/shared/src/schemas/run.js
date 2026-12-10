@@ -11,6 +11,30 @@ export const usageSchema = z.object({
   model: trimmed.default(''),
 });
 
+/**
+ * A successful delivery through the applicant's own mailbox. Kept on the step
+ * so the run stays a record of what was actually sent, not only generated.
+ */
+export const deliverySchema = z.object({
+  provider: z.literal('gmail').default('gmail'),
+  /** Which connection carried the message, so the run records how it left. */
+  method: z.enum(['app-password', 'apps-script']).default('app-password'),
+  from: trimmed.default(''),
+  to: trimmed,
+  subject: trimmed.default(''),
+  messageId: trimmed.default(''),
+  /** Files that travelled with the message, name and size only. */
+  attachments: z
+    .array(
+      z.object({
+        name: trimmed.default(''),
+        size: z.number().int().min(0).default(0),
+      }),
+    )
+    .default([]),
+  at: trimmed,
+});
+
 export const runStepSchema = z.object({
   key: trimmed,
   title: trimmed,
@@ -26,6 +50,8 @@ export const runStepSchema = z.object({
   output: z.any().nullable().default(null),
   /** Variables the template asked for but the context did not supply. */
   missingVariables: z.array(trimmed).default([]),
+  /** Set once the reviewed message is sent through a connected mailbox. */
+  delivery: deliverySchema.nullable().default(null),
   error: trimmed.nullable().default(null),
 });
 
@@ -83,6 +109,11 @@ export const runSchema = z.object({
   error: trimmed.nullable().default(null),
 });
 
+/** Fields a client may change on an existing run. */
+export const runPatchSchema = z.object({
+  label: trimmed.min(1, 'Give the run a name').max(200),
+});
+
 export const runInputSchema = z.object({
   profileId: trimmed.min(1, 'Choose an applicant'),
   pipelineId: trimmed.min(1, 'Choose a pipeline'),
@@ -118,7 +149,13 @@ export function addUsage(a, b) {
  * @returns {number}
  */
 export function estimateCostUsd(usage) {
-  const price = MODEL_PRICING[usage.model ?? ''] ?? MODEL_PRICING.default;
+  // Usage labels carry the engine suffix ("… (sovereign)", "… (demo)"). Strip
+  // it before looking up a price, or every dev-engine step falls through to the
+  // generic default and shows a spend that never happened.
+  const base = String(usage.model ?? '')
+    .replace(/\s+\((?:demo|gemini|sovereign|opencode)\)$/i, '')
+    .trim();
+  const price = MODEL_PRICING[base] ?? (base.startsWith('SovereignEG/') ? { input: 0, output: 0 } : MODEL_PRICING.default);
   const input = (usage.promptTokens / 1_000_000) * price.input;
   const output = ((usage.completionTokens + (usage.reasoningTokens ?? 0)) / 1_000_000) * price.output;
   return Number((input + output).toFixed(4));

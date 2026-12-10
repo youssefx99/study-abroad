@@ -10,9 +10,9 @@ import type { Prompt } from '@/lib/types';
 import { formatNumber } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Field, Textarea } from '@/components/ui/field';
-import { Panel } from '@/components/ui/primitives';
+import { Panel, Tooltip } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/toast';
-import { PageBody, PageHeader, LoadingBlock, ErrorBlock } from '@/components/shared';
+import { PageBody, PageHeader, LoadingBlock, ErrorBlock, CopyButton } from '@/components/shared';
 
 /**
  * Prompt editor.
@@ -154,7 +154,14 @@ export default function PromptEditorPage({ params }: { params: Promise<{ key: st
           <Field
             label="Instructions"
             hint="The role and the rules the model works under."
-            aside={`${formatNumber(systemPrompt.length)} characters`}
+            aside={
+              <span className="flex items-center gap-2">
+                <span>{formatNumber(systemPrompt.length)} characters</span>
+                <Tooltip label="Copy the instructions">
+                  <CopyButton value={systemPrompt} size="iconSm" label="Copy instructions" />
+                </Tooltip>
+              </span>
+            }
           >
             {({ id }) => (
               <Textarea
@@ -170,7 +177,14 @@ export default function PromptEditorPage({ params }: { params: Promise<{ key: st
           <Field
             label="The task"
             hint="Use {{double braces}} to drop in the applicant, the target, or an earlier step."
-            aside={`${formatNumber(userPrompt.length)} characters`}
+            aside={
+              <span className="flex items-center gap-2">
+                <span>{formatNumber(userPrompt.length)} characters</span>
+                <Tooltip label="Copy the task">
+                  <CopyButton value={userPrompt} size="iconSm" label="Copy task" />
+                </Tooltip>
+              </span>
+            }
           >
             {({ id }) => (
               <Textarea

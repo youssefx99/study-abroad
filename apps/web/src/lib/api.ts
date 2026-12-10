@@ -1,7 +1,9 @@
 import type { ApiResponse } from './types';
 import { handleLocalRequest, LocalApiError } from './cloud/local-api';
 import { subscribeToLocalRun, isRunActive, startLocalRun, cancelLocalRun } from './cloud/run-engine';
-import { getApiKey } from './cloud/api-key';
+import { getApiKey, type LlmProvider } from './cloud/api-key';
+import { read } from './cloud/store';
+import { settingsSchema } from '@flow/shared';
 import { analyticsHeaders, trackAction } from './analytics/client';
 
 /**
@@ -165,12 +167,23 @@ export const api = {
 
 /**
  * Verifies the visitor's key with the cheapest possible live call, so they find
- * out it is wrong here rather than forty targets into a run.
+ * out it is wrong here rather than forty targets into a run. The saved provider
+ * decides which key, model, and endpoint answer.
  */
-async function testApiKey(): Promise<{ ok: boolean; message: string }> {
-  const apiKey = getApiKey();
+async function testApiKey(): Promise<{ ok: boolean; message: string; provider?: LlmProvider; model?: string }> {
+  const stored = settingsSchema.parse(read('settings', {}));
+  const provider: LlmProvider = stored.provider === 'sovereign' ? 'sovereign' : 'openai';
+  const model = provider === 'sovereign' ? stored.sovereignModel : stored.openaiModel;
+  const label = provider === 'sovereign' ? 'SovereignEG' : 'OpenAI';
+  const apiKey = getApiKey(provider);
+
   if (!apiKey) {
-    return { ok: false, message: 'No API key is set. Add your own OpenAI key above to run for real.' };
+    return {
+      ok: false,
+      message: `No ${label} API key is set. Add your own ${label} key above to run for real.`,
+      provider,
+      model,
+    };
   }
 
   try {
@@ -179,24 +192,36 @@ async function testApiKey(): Promise<{ ok: boolean; message: string }> {
       headers: { 'content-type': 'application/json', ...analyticsHeaders() },
       body: JSON.stringify({
         apiKey,
+        provider,
+        model,
         step: {
           key: 'key_check',
           title: 'Key check',
           userPrompt: 'Reply with the single word: ready',
           outputSchema: null,
-          config: { model: 'gpt-5-mini', temperature: null, reasoningEffort: null, maxOutputTokens: 16, webSearch: false },
+          config: { model, temperature: null, reasoningEffort: null, maxOutputTokens: 16, webSearch: false },
         },
       }),
     });
 
     const payload = await response.json().catch(() => null);
     if (!response.ok || payload?.success === false) {
-      return { ok: false, message: payload?.error ?? `The check failed with status ${response.status}.` };
+      return { ok: false, message: payload?.error ?? `The check failed with status ${response.status}.`, provider, model };
     }
 
-    return { ok: true, message: `The key works. It answered in ${payload.data.usage.totalTokens} tokens.` };
+    return {
+      ok: true,
+      message: `${label} works. "${model}" answered in ${payload.data.usage.totalTokens} tokens.`,
+      provider,
+      model,
+    };
   } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'The check could not be completed.' };
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : 'The check could not be completed.',
+      provider,
+      model,
+    };
   }
 }
 

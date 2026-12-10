@@ -158,6 +158,8 @@ export function profileToPromptBlock(profile) {
   };
 
   push('Name', profile.fullName);
+  push('Email', profile.email);
+  push('Phone', profile.phone);
   push('Nationality', profile.nationality);
   push('Currently based in', [profile.city, profile.countryOfResidence].filter(Boolean).join(', '));
   push('Headline', profile.headline);
@@ -180,6 +182,11 @@ export function profileToPromptBlock(profile) {
         item.thesisTitle && `thesis "${item.thesisTitle}"`,
       ].filter(Boolean);
       if (parts.length) lines.push(`- ${parts.join(' | ')}`);
+
+      // Coursework, honours, and other detail lives here rather than in the CV
+      // text, so it must travel with the degree it belongs to.
+      const notes = item.notes.trim();
+      if (notes) lines.push(...notes.split('\n').map((line) => `  ${line.trim()}`));
     }
   }
 
@@ -227,7 +234,19 @@ export function profileToPromptBlock(profile) {
     lines.push('', `Links: ${usableLinks.map((l) => `${l.label} ${l.url}`).join(' | ')}`);
   }
 
-  const docsWithText = profile.documents.filter((d) => d.text.trim());
+  // A CV that has already been laid out into the fields above is not repeated:
+  // the structured copy is the one the applicant can correct, and sending both
+  // doubles the same education, experience, and skills to the model. A CV with
+  // no structured counterpart (someone who only pasted text) is still included.
+  const hasStructuredCv =
+    profile.education.length > 0 ||
+    profile.experience.length > 0 ||
+    profile.publications.length > 0 ||
+    profile.skills.length > 0;
+
+  const docsWithText = profile.documents.filter(
+    (d) => d.text.trim() && !(hasStructuredCv && d.kind === 'cv'),
+  );
   if (docsWithText.length) {
     lines.push('', 'Attached document text:');
     for (const d of docsWithText) {

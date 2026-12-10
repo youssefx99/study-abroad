@@ -40,7 +40,7 @@ import {
   REASONING_EFFORTS,
 } from '@flow/shared';
 import { readList, writeList, read, write, exportWorkspace, workspaceSize } from './store';
-import { getApiKeyState, setApiKey, clearApiKey, getApiKey, looksLikeKey } from './api-key';
+import { getApiKeyState, setApiKey, clearApiKey, getApiKey, getProviderKeyStates, looksLikeKey } from './api-key';
 
 /**
  * The gateway's REST surface, implemented against browser storage.
@@ -799,6 +799,26 @@ function handleRuns(method: string, rest: string[], body: Json, query: URLSearch
     return { data: { ...existing, summary: summariseRun(existing), live: false } };
   }
 
+  // Rename. The label is the only editable field: results are history.
+  if (method === 'PATCH' && !tail.length) {
+    const label = String(body.label ?? '').trim();
+    if (!label) throw new LocalApiError('Give the run a name.', 422);
+    if (label.length > 200) throw new LocalApiError('Run names are limited to 200 characters.', 422);
+
+    const updated = runSchema.parse({ ...existing, label });
+    writeList('runs', rows.map((r) => (r.id === id ? updated : r)));
+    return { data: { ...updated, summary: summariseRun(updated), live: false } };
+  }
+
+  // POST /runs/:id/items/:targetId/steps/:stepKey/send — direct mail.
+  // There is no mailbox to reach from the hosted workspace.
+  if (method === 'POST' && tail[0] === 'items' && tail[2] === 'steps' && tail[4] === 'send') {
+    throw new LocalApiError(
+      'Direct sending needs the self-hosted app. This hosted workspace cannot connect to Gmail.',
+      501,
+    );
+  }
+
   // PATCH /runs/:id/items/:targetId/steps/:stepKey — an edited draft.
   if (method === 'PATCH' && tail[0] === 'items' && tail[2] === 'steps') {
     const [, targetId, , stepKey] = tail;
@@ -808,7 +828,7 @@ function handleRuns(method: string, rest: string[], body: Json, query: URLSearch
       ...existing,
       items: existing.items.map((item) =>
         item.targetId === targetId
-          ? { ...item, steps: item.steps.map((step) => (step.key === stepKey ? { ...step, output: body.output } : step)) }
+          ? { ...item, steps: item.steps.map((step) => (step.key === stepKey ? { ...step, output: body.output, delivery: null } : step)) }
           : item,
       ),
     });
@@ -826,60 +846,112 @@ function handleRuns(method: string, rest: string[], body: Json, query: URLSearch
   throw new LocalApiError(`No route matches ${method} /api/runs`, 404);
 }
 
-function handleSettings(method: string, rest: string[], body: Json) {
+function handleSettings(method: string, rest: string[], body: Json, query: URLSearchParams) {
   const stored = settingsSchema.parse(read('settings', {}));
   const [section, action] = rest;
 
+  /** The provider a request is about: an explicit one, else the saved choice. */
+  const pickProvider = (explicit: unknown) =>
+    explicit === 'sovereign' || explicit === 'openai'
+      ? explicit
+      : stored.provider === 'sovereign'
+        ? 'sovereign'
+        : 'openai';
+
+  /** Browser key state shaped like the server's ApiKeyState. */
+  const describe = (provider: 'openai' | 'sovereign') => {
+    const state = getApiKeyState(provider);
+    return { present: state.present, source: state.present ? 'settings' : 'none', hint: state.hint, editable: true };
+  };
+
+  const view = (settings: typeof stored, provider: 'openai' | 'sovereign') => {
+    const keyState = getApiKeyState(provider);
+    const model =
+      provider === 'sovereign'
+        ? settings.sovereignModel
+        : settings.openaiModel;
+
+    return {
+      ...settings,
+      apiKey: describe(provider),
+      providers: { openai: describe('openai'), sovereign: describe('sovereign') },
+      engine: { provider, model },
+      remembered: keyState.remembered,
+      demoModeActive: settings.demoMode || !keyState.present,
+      dataDir: 'this browser',
+      storageBytes: workspaceSize(),
+    };
+  };
+
   if (section === 'api-key') {
     if (action === 'test' && method === 'POST') {
-      const key = getApiKey();
+      const provider = pickProvider(body.provider);
+      const label = provider === 'sovereign' ? 'SovereignEG' : 'OpenAI';
+      const model = provider === 'sovereign' ? stored.sovereignModel : stored.openaiModel;
+      const key = getApiKey(provider);
       if (!key) {
-        return { data: { ok: false, message: 'No API key is set. Add your own OpenAI key above to run for real.' } };
+        return {
+          data: {
+            ok: false,
+            message: `No ${label} API key is set. Add your own ${label} key above to run for real.`,
+            provider,
+            model,
+          },
+        };
       }
       // The actual check is a live call, made by the caller so this stays sync.
-      return { data: { ok: true, message: 'pending', model: stored.analysisModel } };
+      return { data: { ok: true, message: 'pending', provider, model } };
     }
 
     if (method === 'PUT') {
+      const provider = pickProvider(body.provider);
       const key = String(body.apiKey ?? '').trim();
       if (!looksLikeKey(key)) throw new LocalApiError('That does not look like a complete API key.', 422);
-      return { data: setApiKey(key, Boolean(body.remember)) };
+      return { data: setApiKey(provider, key, Boolean(body.remember)) };
     }
 
     if (method === 'DELETE') {
-      clearApiKey();
-      return { data: getApiKeyState() };
+      const provider = pickProvider(query.get('provider'));
+      clearApiKey(provider);
+      return { data: describe(provider) };
     }
   }
 
-  const keyState = getApiKeyState();
+  if (section === 'email') {
+    if (method === 'GET') {
+      return {
+        data: {
+          supported: false,
+          provider: 'gmail',
+          method: stored.emailMethod,
+          address: stored.emailAddress,
+          fromName: stored.emailFromName,
+          addressEditable: true,
+          appPassword: { present: false, source: 'none', hint: '', editable: false },
+          bridge: { present: false, urlHint: '', secretPresent: false, editable: false },
+          ready: false,
+        },
+      };
+    }
+
+    throw new LocalApiError(
+      'Direct sending needs the self-hosted app. This hosted workspace keeps your data in the browser and cannot open a connection to Gmail.',
+      501,
+    );
+  }
+
+  const provider = pickProvider(null);
 
   if (method === 'GET') {
-    return {
-      data: {
-        ...stored,
-        apiKey: { present: keyState.present, source: keyState.present ? 'settings' : 'none', hint: keyState.hint, editable: true },
-        remembered: keyState.remembered,
-        demoModeActive: stored.demoMode || !keyState.present,
-        dataDir: 'this browser',
-        storageBytes: workspaceSize(),
-      },
-    };
+    return { data: view(stored, provider) };
   }
 
   if (method === 'PATCH') {
     const updated = settingsSchema.parse({ ...stored, ...body, updatedAt: now() });
     write('settings', updated);
-    return {
-      data: {
-        ...updated,
-        apiKey: { present: keyState.present, source: keyState.present ? 'settings' : 'none', hint: keyState.hint, editable: true },
-        remembered: keyState.remembered,
-        demoModeActive: updated.demoMode || !keyState.present,
-        dataDir: 'this browser',
-        storageBytes: workspaceSize(),
-      },
-    };
+    // A PATCH may have changed the provider; describe the newly active one.
+    const nextProvider = updated.provider === 'sovereign' ? 'sovereign' : 'openai';
+    return { data: view(updated, nextProvider) };
   }
 
   throw new LocalApiError(`No route matches ${method} /api/settings`, 404);
@@ -888,7 +960,15 @@ function handleSettings(method: string, rest: string[], body: Json) {
 function handleOverview() {
   const runs = readList<Json>('runs').map((r) => runSchema.parse(r));
   const stored = settingsSchema.parse(read('settings', {}));
-  const keyState = getApiKeyState();
+  const provider = stored.provider === 'sovereign' ? 'sovereign' : 'openai';
+  const keyState = getApiKeyState(provider);
+  const providerStates = getProviderKeyStates();
+  const describe = (state: ReturnType<typeof getApiKeyState>) => ({
+    present: state.present,
+    source: state.present ? 'settings' : 'none',
+    hint: state.hint,
+    editable: true,
+  });
 
   const totals = runs.reduce(
     (acc, run) => {
@@ -921,7 +1001,13 @@ function handleOverview() {
         })),
       activeRuns: [],
       demoModeActive: stored.demoMode || !keyState.present,
-      apiKey: { present: keyState.present, source: keyState.present ? 'settings' : 'none', hint: keyState.hint, editable: true },
+      apiKey: describe(keyState),
+      providers: { openai: describe(providerStates.openai), sovereign: describe(providerStates.sovereign) },
+      provider,
+      engine: {
+        provider,
+        model: provider === 'sovereign' ? stored.sovereignModel : stored.openaiModel,
+      },
     },
   };
 }
@@ -977,7 +1063,7 @@ export function handleLocalRequest(method: string, path: string, body: Json = {}
     case 'runs':
       return handleRuns(method, rest, body, query);
     case 'settings':
-      return handleSettings(method, rest, body);
+      return handleSettings(method, rest, body, query);
     case 'overview':
       return handleOverview();
     default:

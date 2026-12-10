@@ -225,7 +225,8 @@ function ThemeToggle() {
  */
 function DemoModeIndicator() {
   const { data } = useSWR<Overview>('/api/overview', fetcher, { refreshInterval: 30_000 });
-  const keyState = useApiKeyState();
+  // The active provider's key is the one that decides whether this is a demo.
+  const keyState = useApiKeyState(data?.provider ?? 'openai');
 
   // Hosted, the absence of a key is the single most useful thing to surface:
   // it is the one step between the visitor and a real draft, and only they can

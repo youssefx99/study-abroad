@@ -213,7 +213,7 @@ export function CvImportDialog({
               </details>
 
               <p className="text-xs text-[var(--color-text-faint)]">
-                {formatNumber(text.length)} characters of CV text kept, so drafts can quote it.
+                {formatNumber(text.length)} characters of CV text saved with the profile.
               </p>
             </>
           )}

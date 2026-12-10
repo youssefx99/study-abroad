@@ -8,10 +8,13 @@
     ".": "./src/index.js",
     "./executor": "./src/executor.js",
     "./secrets": "./src/secrets.js",
-    "./demo": "./src/demo.js"
+    "./demo": "./src/demo.js",
+    "./chat-completions": "./src/chat-completions.js",
+    "./opencode": "./src/opencode.js"
   },
   "dependencies": {
     "@flow/shared": "*",
+    "@flow/search": "*",
     "openai": "^4.77.0",
     "@flow/service-kit": "*"
   }
