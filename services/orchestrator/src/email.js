@@ -32,6 +32,22 @@ function createTransport({ user, appPassword }) {
   });
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Plain text is the source of truth; this gives mail clients an HTML version
+ * that preserves line breaks and lets them pick direction (RTL/LTR) correctly.
+ */
+export function plainTextToHtml(body) {
+  return `<div dir="auto" style="white-space:pre-wrap;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;text-align:start;">${escapeHtml(body)}</div>`;
+}
+
 /**
  * Turns a nodemailer/SMTP failure into advice the applicant can act on.
  * Gmail's raw errors ("Invalid login: 535-5.7.8 ...") are accurate and useless
@@ -114,6 +130,9 @@ export async function sendGmail({ user, appPassword, fromName, to, subject, body
       to,
       subject: safeSubject || '(no subject)',
       text: body,
+      // HTML preserves line breaks and gives clients a direction hint, which
+      // avoids "stacked"/misaligned plain-text rendering in RTL mail UIs.
+      html: plainTextToHtml(body),
       // Nodemailer takes the bytes directly, so the base64 round trip ends here.
       attachments: attachments.length ? attachments : undefined,
     });

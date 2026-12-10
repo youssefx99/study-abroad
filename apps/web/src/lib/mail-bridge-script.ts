@@ -47,6 +47,9 @@ function doPost(e) {
       }
 
       var options = { name: String(body.name || '') };
+      if (body.html) {
+        options.htmlBody = String(body.html);
+      }
 
       if (body.action === 'send-with-attachment') {
         if (!body.attachment || !body.attachment.data) {

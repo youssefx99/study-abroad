@@ -136,11 +136,12 @@ export async function verifyBridge({ url, secret }) {
  *   to: string,
  *   subject: string,
  *   body: string,
+ *   html?: string,
  *   attachment?: { fileName: string, mimeType: string, dataBase64: string },
  * }} input
  * @returns {Promise<{ messageId: string, accepted: string[] }>}
  */
-export async function sendViaBridge({ url, secret, fromName, to, subject, body, attachment }) {
+export async function sendViaBridge({ url, secret, fromName, to, subject, body, html, attachment }) {
   // Gmail caps a subject at 250 characters, and a newline would start a new
   // header. Flattening both is the script's job too, but doing it here keeps
   // the failure out of the script's less detailed error path.
@@ -161,6 +162,10 @@ export async function sendViaBridge({ url, secret, fromName, to, subject, body, 
     body,
     name: safeName,
   };
+
+  if (html) {
+    payload.html = html;
+  }
 
   if (attachment) {
     // A distinct action rather than an extra field: the first release of the

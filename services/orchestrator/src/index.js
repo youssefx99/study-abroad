@@ -30,7 +30,7 @@ import {
 } from '@flow/shared';
 import { assertGeminiDataPolicy } from '@flow/llm';
 import { resolveEngineSelection, invalidateApiKeyCache } from '@flow/llm/secrets';
-import { sendGmail, verifyGmail } from './email.js';
+import { sendGmail, verifyGmail, plainTextToHtml } from './email.js';
 import { isBridgeUrl, sendViaBridge, verifyBridge } from './mail-bridge.js';
 import { executeRun } from './runner.js';
 
@@ -995,6 +995,7 @@ app.post(
 
     const attachment = normaliseAttachment(input.attachment);
     const fromName = settings.emailFromName || run.profileName;
+    const html = plainTextToHtml(input.body);
     let result;
     try {
       if (email.method === 'apps-script') {
@@ -1006,6 +1007,7 @@ app.post(
           to: input.to,
           subject: input.subject,
           body: input.body,
+          html,
           attachment: attachment
             ? {
                 fileName: attachment.fileName,
